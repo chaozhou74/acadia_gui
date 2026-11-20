@@ -26,6 +26,7 @@ far faster than the plot can be redrawn.
 import functools
 import inspect
 import logging
+import math
 import traceback
 
 from PyQt5.QtCore import Qt, QTimer
@@ -1210,15 +1211,21 @@ class SequenceWidget(QWidget):
         span = max(hi - lo, 1e-9)
         full = max(full_hi - full_lo, 1e-9)
         zoomed_out = span >= full - 1e-6
+        # QScrollBar holds a 32-bit int. In whole ns that is 2.1 s, and a pin can legitimately
+        # draw longer: CSWAP's Trotter repeat_until pinned one pass past its table makes a
+        # register-driven dwell wrap to 2^32 cycles (43 s). Count the bar in units of
+        # ``unit`` ns -- 1 ns for any normal sequence, coarser only beyond 1e9 ns.
+        unit = self._scroll_unit = max(1, math.ceil(max(abs(full_lo), abs(full_hi), abs(lo), abs(hi),
+                                                         span) / 1e9))
         self._syncing_scroll = True
         try:
             # value = window start, pageStep = window width, maximum = last valid start.
-            # All in integer ns; a 1 ns granularity is far finer than MIN_SPAN_NS = 2.0.
-            self.time_scroll.setMinimum(int(full_lo))
-            self.time_scroll.setMaximum(max(int(full_hi - span), int(full_lo)))
-            self.time_scroll.setPageStep(max(int(span), 1))
-            self.time_scroll.setSingleStep(max(int(span / 10), 1))   # arrow = 10% of a window
-            self.time_scroll.setValue(int(lo))
+            # In units of ``unit`` ns; 1 ns granularity is far finer than MIN_SPAN_NS = 2.0.
+            self.time_scroll.setMinimum(int(full_lo / unit))
+            self.time_scroll.setMaximum(max(int((full_hi - span) / unit), int(full_lo / unit)))
+            self.time_scroll.setPageStep(max(int(span / unit), 1))
+            self.time_scroll.setSingleStep(max(int(span / 10 / unit), 1))   # arrow = 10% of a window
+            self.time_scroll.setValue(int(lo / unit))
             self.time_scroll.setEnabled(not zoomed_out)
         finally:
             self._syncing_scroll = False
@@ -1236,7 +1243,8 @@ class SequenceWidget(QWidget):
             return
         lo, hi = self.view.xlim_ns
         span = hi - lo
-        self.view.set_window(float(value), float(value) + span, throttle=True)
+        start = float(value) * getattr(self, "_scroll_unit", 1)
+        self.view.set_window(start, start + span, throttle=True)
 
     # ---------------- vertical lane scrollbar ----------------
 
