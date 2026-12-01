@@ -12,7 +12,7 @@ from PyQt5.QtGui import QIcon, QDesktopServices
 
 from acadia_gui import THEME_PATH, CONFIG_PATH
 from acadia_gui.icons import get_icon
-from acadia_gui.utils import load_user_config, save_user_config
+from acadia_gui.utils import load_user_config, update_user_config
 from acadia_qmsmt.utils.path_adapter import detect_platform, to_windows_path
 
 MEM_THRES_MEDIUM = 3 # threshold for medium memory usage, in GB
@@ -170,7 +170,9 @@ class AppMenuBar(QMenuBar):
             self.apply_theme_callback(theme_name)
         if save:
             self.config["theme"] = theme_name
-            save_user_config(self.config)
+            # update just this key on disk: saving the config cached at startup would wipe keys
+            # written since (auto_jump_to_newest, last_root, ...)
+            update_user_config(theme=theme_name)
 
     def update_memory_label(self):
         mem_bytes = psutil.Process(os.getpid()).memory_info().rss
@@ -306,7 +308,7 @@ class AppMenuBar(QMenuBar):
         )
         if ok:
             self.config["scale_factor"] = str(new_scale)
-            save_user_config(self.config)
+            update_user_config(scale_factor=str(new_scale))
             QMessageBox.information(self, "Restart Required", "Restart the application to apply new scaling.\n\n"
                                     f"If the GUI becomes unusable, "
                                     f"manually edit the value of `scale_factor` in `{CONFIG_PATH}`")

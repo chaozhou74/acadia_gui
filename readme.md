@@ -149,8 +149,11 @@ git config core.hooksPath .githooks
 ## Trouble shooting
 -  **Error loading 'xcb' Plugin**
 
-   On native Linux, or on WSL when falling back to `xcb` (the app uses the **Wayland**
-   backend on WSL by default), a missing system library gives:
+   On WSL the app picks the Qt backend from the GUI scale: **Wayland** at scale 1 (menus and
+   dropdowns close fastest), **xcb** at any other scale (e.g. 1.2 or 2 for 4K), because WSLg
+   misplaces mouse clicks inside Wayland popups when Qt scaling is active. If the xcb plugin's
+   libraries are missing it falls back to Wayland and logs a hint. On native Linux, or on WSL
+   with xcb, a missing system library gives:
     ```
 	qt.qpa.plugin: Could not load the Qt platform plugin "xcb" in "" even though it was found.
 	This application failed to start because no Qt platform plugin could be initialized. Reinstalling the application may fix this problem.
@@ -184,3 +187,37 @@ git config core.hooksPath .githooks
 ---
 
 ## Issues
+
+## `frozone_gui` on top of `dev/seq_viz_update` (2026-12-01)
+
+This branch is Chao's `dev/seq_viz_update` (folder tree, jump to newest and auto-jump, search,
+instrument view and tracker, live loading, iteration window) with only these additions:
+
+- **Snapshot to clipboard** goes through `acadia_gui/clipboard.py` (PowerShell in a `QProcess` with
+  a timeout) and its settings are a small dialog. The direct `subprocess.run` blocked the window
+  for as long as PowerShell took (638 ms measured against a 600 ms fake PowerShell; 33 ms here).
+- **WSL backend by GUI scale**: Wayland at scale 1, xcb otherwise (clicks inside Wayland popups
+  land in the wrong place when Qt scaling is on), with dropdown lists drawn inside the window and
+  closed menus removed at once (`gui/inline_combo.py`, `safety.install_fast_popup_close`).
+- **Diagnostics**: a rotating log in `~/.cache/acadia_gui/` and the Python stack of any GUI stall
+  over 1 s (`safety.UiStallWatchdog`).
+- Theme / scale changes write only their own key to the config (writing the dict cached at start
+  wiped keys set since, e.g. the auto-jump toggle); a live tick waits at least as long as the last
+  one took before the next; the plot list is refilled without plotting twice.
+- **SeeQuence panel** is the `frozone` one (it reads the `frozone` qmsmt engine), with Chao's point
+  slider, Left/Right stepping, "A" (back to auto) buttons and "absolute" default added.
+
+## SeeQuence: loaded settings and feedback paths
+
+The Trace panel's **one shot per loaded setting** control is on by default.
+It visualizes with `shots_per_load=1`, without changing the archived run or any
+hardware instruction. Thus a 1,000-shot batch occupies one selector point,
+instead of hiding later settings behind the 4,096-point capture limit.
+Uncheck it and press Reload for the original individual-shot view; truncation
+is shown in the status line. This applies to runtimes using `shots_per_load`.
+
+Unknown simple register comparisons use one provisional zero value, and stay
+labelled assumed. Complementary g/e tests therefore draw one possible input,
+rather than an impossible pi followed by its zero-amplitude alternative.
+Controls still allow explicit alternative paths. Restart an already running
+data browser to load the updated viewer code, then Reload the data folder.

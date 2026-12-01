@@ -4,7 +4,6 @@ import inspect
 from functools import partial, wraps
 from typing import Iterable, Union, Callable, Literal, Annotated, get_type_hints, get_args, get_origin
 from collections import defaultdict
-import subprocess
 import logging
 from pathlib import Path
 import ast
@@ -18,7 +17,8 @@ from matplotlib.ticker import ScalarFormatter
 
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QWidgetAction, QMenu, QAction, QApplication, QToolButton, QPushButton,
-    QProgressBar, QLineEdit, QLabel, QComboBox, QGroupBox, QGridLayout, QCheckBox, QSizePolicy, QFrame, QSlider
+    QProgressBar, QLineEdit, QLabel, QComboBox, QGroupBox, QGridLayout, QCheckBox, QSizePolicy, QFrame, QSlider,
+    QDialog, QFormLayout, QSpinBox, QDoubleSpinBox, QDialogButtonBox
 )
 from PyQt5.QtCore import QTimer, Qt, QSize, pyqtSignal
 from PyQt5 import QtCore, QtGui
@@ -27,10 +27,10 @@ from PyQt5.QtGui import QImage, QPainter, QFont, QIcon, QFontMetrics
 from acadia_qmsmt.utils.saved_runtime_loader import get_saved_runtime_class, load_runtime_from_data_dir
 from acadia_qmsmt.utils import get_registered_plot_methods, get_data_process_method, get_registered_button_methods
 from acadia_qmsmt.utils.annotation import AXS_SHAPE_TAG, get_registered_methods, get_registered_customizer
-from acadia_qmsmt.utils.path_adapter import to_windows_path, detect_platform
 
 from acadia_gui.icons import get_icon, style_mpl_toolbar
 from acadia_gui.gui.iter_window import ITER_WINDOWABLE_ATTR, windowed_reshape
+from acadia_gui.clipboard import copy_image_to_clipboard
 
 
 # files used for rough estimate of progress rate, ETA, etc
@@ -458,6 +458,7 @@ class LivePlotWidget(QWidget):
         self.update_indicator_file = update_indicator_file
         self.create_indicator_file = create_indicator_file
         self.last_mtime = 0
+        self._next_allowed_update = 0.0  # back-pressure deadline, see update_plot
         self.plot_registry = {}
         self.current_plot_name = None
         self.ready = False
@@ -488,6 +489,7 @@ class LivePlotWidget(QWidget):
         self.snapshot_original_height_inch = 4
         self.snapshot_scale_factor = 0.1 # scale factor for the smaller plot
         self.snapshot_title_font = 10
+        self.snapshot_settings_dialog = None   # the settings dialog while it is open
 
 
         # Each item is a tuple: (label, is_checkable, handler_function)
@@ -703,8 +705,14 @@ class LivePlotWidget(QWidget):
 
         # Get all registered plots and populate dropdown
         self.plot_registry = get_registered_plot_methods(self.rt)
-        self.plot_selector.clear()
-        self.plot_selector.addItems(list(self.plot_registry.keys()))
+        # Repopulate silently: clear()/addItems() each emit currentIndexChanged -> select_plot,
+        # which would build inputs and plot twice before the explicit select_plot below.
+        self.plot_selector.blockSignals(True)
+        try:
+            self.plot_selector.clear()
+            self.plot_selector.addItems(list(self.plot_registry.keys()))
+        finally:
+            self.plot_selector.blockSignals(False)
         try:
             self.data_processor_name = get_data_process_method(self.rt)
         except AttributeError as e:
@@ -883,6 +891,17 @@ class LivePlotWidget(QWidget):
         if not force and current_mtime <= self.last_mtime:
             return
 
+        # BACK-PRESSURE. One tick costs load + process + draw, and on a large dataset that can
+        # run to seconds -- far longer than the poll interval. The timer then re-fires the
+        # moment the handler returns, so ticks run back to back and the event loop never gets
+        # to repaint or accept input: the window looks frozen even though it is working.
+        # Keep at least as much idle time as the last tick consumed. This changes only WHEN an
+        # update happens, never what it computes, and a user-driven update (force) skips it.
+        now = time.monotonic()
+        if not force and now < self._next_allowed_update:
+            return
+        tick_started = now
+
         self.last_mtime = current_mtime
 
         # A pinned window that already sits entirely inside processed data cannot change
@@ -912,7 +931,7 @@ class LivePlotWidget(QWidget):
                         return
 
                 completed_iter = None
-                if hasattr(self.rt, self.data_processor_name):
+                if self.data_processor_name and hasattr(self.rt, self.data_processor_name):
                     processor_func = getattr(self.rt, self.data_processor_name)
                     proc_kwargs = parse_inputs(self.process_inputs)
                     active_window = self.progress_bar.window() if self._supports_window else None
@@ -966,6 +985,7 @@ class LivePlotWidget(QWidget):
         # make plot
         method_name = self.plot_registry.get(self.current_plot_name)
         if not method_name:
+            self._next_allowed_update = time.monotonic() + (time.monotonic() - tick_started)
             return
         if self.completed_iter is not None:
             try:
@@ -976,6 +996,9 @@ class LivePlotWidget(QWidget):
                 self.canvas.draw()
             except Exception as e:
                 logger.error(f"Error making plot '{method_name}': {e}", exc_info=True)
+
+        # See BACK-PRESSURE above: give the event loop at least as long idle as this tick took.
+        self._next_allowed_update = time.monotonic() + (time.monotonic() - tick_started)
 
 
     def make_plot(self, figure: Figure, plot_method_name: str, prepare_pcm=False, force_remake_axes=False):
@@ -1630,9 +1653,15 @@ class LivePlotWidget(QWidget):
 
             menu.addAction(action)
 
-        gui_event = getattr(event, "guiEvent", None)        # at the click itself
-        menu.exec_(self.canvas.mapToGlobal(gui_event.pos()) if gui_event is not None
-                   else QtGui.QCursor.pos())
+        # Open at the click itself. On Wayland QCursor.pos() is stale (global origin), so fall back
+        # to the matplotlib event position (device pixels, origin bottom-left) when there is no Qt event.
+        gui_event = getattr(event, "guiEvent", None)
+        if gui_event is not None and hasattr(gui_event, "pos"):
+            local = gui_event.pos()
+        else:
+            dpr = self.canvas.devicePixelRatioF() or 1.0
+            local = QtCore.QPoint(int(event.x / dpr), int(self.canvas.height() - event.y / dpr))
+        menu.exec_(self.canvas.mapToGlobal(local))
         menu.deleteLater()      # the window owns it now
 
     def autoscale_ax(self, ax):
@@ -1765,130 +1794,117 @@ class LivePlotWidget(QWidget):
         painter.end()
 
 
-        # if on WSL, we have to first save the figure to a temp file, then transfer it to windows clipboard via
-        # powershell, because WSL doesn't have direct access to windows clipboard.
-        if detect_platform() == "wsl":
-            # --- Save to PNG ---
-            temp_dir = f"/tmp"
-            temp_path = os.path.join(temp_dir, "snapshot.png")
-            final_image.save(temp_path, "PNG")
-
-            # --- Wait for file to appear ---
-            timeout = 2
-            start_time = time.time()
-            while not os.path.exists(temp_path):
-                if time.time() - start_time > timeout:
-                    raise RuntimeError(f"Timeout waiting for snapshot file {temp_path}")
-                time.sleep(0.05)
-
-            # --- Copy to clipboard using PowerShell ---
-            powershell_script = f"""
-            Add-Type -AssemblyName System.Windows.Forms
-            Add-Type -AssemblyName System.Drawing
-            $img = [System.Drawing.Image]::FromFile('{to_windows_path(temp_path)}')
-            [System.Windows.Forms.Clipboard]::SetImage($img)
-            """
-
-            try:
-                subprocess.run(
-                    ['powershell.exe', '-ExecutionPolicy', 'Bypass', '-Command', powershell_script],
-                    check=True
-                )
-                logger.info(f"Snapshot {self.data_path}/{self.current_plot_name} copied to clipboard!")
-            except Exception as e:
-                logger.error(f"Failed to copy snapshot to clipboard: {e}", exc_info=True)
-
-        # if on actual linux, we can just directly copy to clipboard.
-        else:
-            # --- Copy directly to clipboard ---
-            try:
-                clipboard = QApplication.clipboard()
-                clipboard.setImage(final_image)
-                logger.info(f"Snapshot {self.data_path}/{self.current_plot_name} copied to clipboard!")
-            except Exception as e:
-                logger.error(f"Failed to copy snapshot to clipboard: {e}", exc_info=True)
+        # Hand the image to the clipboard asynchronously (on WSL via powershell.exe in a QProcess
+        # with a closed stdin and a timeout) -- the GUI never waits on it. See acadia_gui.clipboard.
+        copy_image_to_clipboard(final_image, f"{self.data_path}/{self.current_plot_name}")
 
         # clean up
         del canvas
         fig.clf()
         del fig
 
-    def show_snapshot_settings(self):
+    def show_snapshot_settings(self, *_):
         """
-        menu for adjusting the snapshot parameters
+        Dialog for the snapshot size settings (right-click on the snapshot button). The values are
+        kept on this widget, i.e. for as long as the GUI is open.
+
+        A real dialog, not line edits embedded in a QMenu: a menu grabs the keyboard for its own
+        navigation, so typing into fields inside it was unreliable (notably under Wayland/WSLg).
         """
-        menu = QMenu(self)
-        # --- Create a small QWidget to hold all input fields ---
-        widget = QWidget()
-        layout = QGridLayout(widget)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Snapshot settings")
+        form = QFormLayout(dialog)
 
-        dpi_input = QLineEdit(str(self.snapshot_original_dpi))
-        width_input = QLineEdit(str(self.snapshot_original_width_inch))
-        height_input = QLineEdit(str(self.snapshot_original_height_inch))
-        scale_input = QLineEdit(str(self.snapshot_scale_factor))
-        font_input = QLineEdit(str(self.snapshot_title_font))
+        dpi_input = QSpinBox()
+        dpi_input.setRange(50, 2400)
+        dpi_input.setSingleStep(50)
+        dpi_input.setValue(int(self.snapshot_original_dpi))
+        dpi_input.setToolTip("DPI of the original figure before scaling")
 
-        for lineedit in (dpi_input, width_input, height_input, scale_input, font_input):
-            lineedit.setFixedWidth(50)
+        width_input = QDoubleSpinBox()
+        width_input.setRange(1.0, 30.0)
+        width_input.setDecimals(2)
+        width_input.setSingleStep(0.5)
+        width_input.setValue(float(self.snapshot_original_width_inch))
+        width_input.setToolTip("Width of the original figure before scaling")
 
-        label_ = QLabel("Original DPI:")
-        label_.setToolTip("DPI of the original figure before scaling")
-        layout.addWidget(label_, 0, 0)
-        layout.addWidget(dpi_input, 0, 1)
-        label_ = QLabel("Original width (in):")
-        label_.setToolTip("Width of the original figure before scaling")
-        layout.addWidget(label_, 1, 0)
-        layout.addWidget(width_input, 1, 1)
-        label_ = QLabel("Original height (in):")
-        label_.setToolTip("Height of the original figure before scaling")
-        layout.addWidget(label_, 2, 0)
-        layout.addWidget(height_input, 2, 1)
-        label_ = QLabel("Scale Factor:")
-        label_.setToolTip("Scaling factor applied to the original figure, for copying into clipboard")
-        layout.addWidget(label_, 3, 0)
-        layout.addWidget(scale_input, 3, 1)
-        label_ = QLabel("Title Font Size:")
-        label_.setToolTip("Font size of the data path title")
-        layout.addWidget(label_, 4, 0)
-        layout.addWidget(font_input, 4, 1)
+        height_input = QDoubleSpinBox()
+        height_input.setRange(1.0, 30.0)
+        height_input.setDecimals(2)
+        height_input.setSingleStep(0.5)
+        height_input.setValue(float(self.snapshot_original_height_inch))
+        height_input.setToolTip("Height of the original figure before scaling")
 
+        scale_input = QDoubleSpinBox()
+        scale_input.setRange(0.01, 2.0)
+        scale_input.setDecimals(3)
+        scale_input.setSingleStep(0.01)
+        scale_input.setValue(float(self.snapshot_scale_factor))
+        scale_input.setToolTip("Scaling factor applied to the original figure, for copying into clipboard")
 
-        widget_action = QWidgetAction(menu)
-        widget_action.setDefaultWidget(widget)
-        menu.addAction(widget_action)
+        font_input = QSpinBox()
+        font_input.setRange(4, 72)
+        font_input.setValue(int(self.snapshot_title_font))
+        font_input.setToolTip("Font size of the data path title")
 
-        # --- Add OK and Cancel buttons at the bottom ---
-        ok_action = QAction("OK", self)
-        menu.addAction(ok_action)
-        def accept():
+        result_label = QLabel()
+        def update_result_size():
+            w = int(width_input.value() * dpi_input.value() * scale_input.value())
+            h = int(height_input.value() * dpi_input.value() * scale_input.value())
+            result_label.setText(f"{w} x {h} px")
+        for spin in (dpi_input, width_input, height_input, scale_input):
+            spin.valueChanged.connect(update_result_size)
+        update_result_size()
+
+        form.addRow("Original DPI:", dpi_input)
+        form.addRow("Original width (in):", width_input)
+        form.addRow("Original height (in):", height_input)
+        form.addRow("Scale factor:", scale_input)
+        form.addRow("Title font size:", font_input)
+        form.addRow("Snapshot size:", result_label)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+
+        self.snapshot_settings_dialog = dialog   # reachable for tests
+        def report_focus():
             try:
-                self.snapshot_original_dpi = int(dpi_input.text())
-                self.snapshot_original_width_inch = float(width_input.text())
-                self.snapshot_original_height_inch = float(height_input.text())
-                self.snapshot_scale_factor = float(scale_input.text())
-                self.snapshot_title_font = int(font_input.text())
-            except ValueError:
+                if dialog.isVisible():
+                    fw = QApplication.focusWidget()
+                    logger.info(f"Snapshot settings dialog: active={dialog.isActiveWindow()} "
+                                f"focus={type(fw).__name__ if fw else None}")
+            except RuntimeError:     # already closed and deleted
                 pass
-            menu.close()
-        ok_action.triggered.connect(accept)
-
-        # --- Connect Enter key (returnPressed) ---
-        for lineedit in (dpi_input, width_input, height_input, scale_input, font_input):
-            lineedit.returnPressed.connect(accept)
-
-        # # --- Make menu release the button when it closes ---
-        def reset_button():
-            self.snapshot_button.setDown(False)
-            self.snapshot_button.update()
-        menu.aboutToHide.connect(reset_button)
-
-        # --- Show the menu just below the snapshot button ---
-        menu.exec_(self.snapshot_button.mapToGlobal(QtCore.QPoint(0, self.snapshot_button.height())))
+        QTimer.singleShot(500, report_focus)
+        dialog.raise_()
+        dialog.activateWindow()
+        if dialog.exec_() == QDialog.Accepted:
+            self.snapshot_original_dpi = dpi_input.value()
+            self.snapshot_original_width_inch = width_input.value()
+            self.snapshot_original_height_inch = height_input.value()
+            self.snapshot_scale_factor = scale_input.value()
+            self.snapshot_title_font = font_input.value()
+            logger.info(f"Snapshot settings: {self.snapshot_original_width_inch}x{self.snapshot_original_height_inch} in"
+                        f" @ {self.snapshot_original_dpi} dpi, scale {self.snapshot_scale_factor}"
+                        f" -> {result_label.text()}")
+        else:
+            logger.info("Snapshot settings dialog cancelled")
+        self.snapshot_settings_dialog = None
+        dialog.deleteLater()
+        self.snapshot_button.setDown(False)
 
     # ---------- stop button behaviour ---------------
     def drop_stop_flag(self):
+        if not self.data_path:
+            return
         stop_path = Path(self.data_path) / STOP_INDICATOR_FILE
-        stop_path.touch(exist_ok=True)
+        try:
+            stop_path.touch(exist_ok=True)
+        except OSError as e:
+            logger.error(f"Could not stop the run: failed to write {stop_path}: {e}")
+            return
         logger.info(f"Dropped '{STOP_INDICATOR_FILE}' in {self.data_path}")
         self.update_stop_button_state()
 
@@ -1949,12 +1965,15 @@ class LivePlotWidget(QWidget):
         self.plot_inputs = {}
         self.update_buttons = {}
 
-        # Reset dropdown and state
+        # Reset dropdown and state (silently: no select_plot for an empty selector)
+        self.plot_selector.blockSignals(True)
         self.plot_selector.clear()
+        self.plot_selector.blockSignals(False)
         self.checked_right_click_flags.clear()
         self._ax_state_before_action.clear()
         self.current_plot_name = None
         self.plot_registry = {}
+        self._next_allowed_update = 0.0
 
         # Progress bar reset
         self.progress_bar.setValue(0)
@@ -1987,7 +2006,8 @@ class LivePlotWidget(QWidget):
         self._fresh_load_mtime = None
 
         self.canvas.figure.clf()
-        self.canvas.draw()
+        self.canvas.draw_idle()
+        self._needs_layout = True
 
         # The kwarg/button group boxes just got emptied above. The QVBoxLayout
         # that places these 3 boxes (kwargs_row) caches each box's minimum size

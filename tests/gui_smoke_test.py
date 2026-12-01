@@ -886,21 +886,14 @@ def section_plots(s):
             qc.QtWidgets.QFileDialog.getSaveFileName = real_dialog
         s.check("toolbar save", os.path.exists(out) and os.path.getsize(out) > 1000)
         got = {}
-
-        class FakeClipboard:
-            def setImage(self, image):
-                got["image"] = image
-
-        class FakeApp:
-            @staticmethod
-            def clipboard():
-                return FakeClipboard()
-        real_app, real_platform = lpw.QApplication, lpw.detect_platform
-        lpw.QApplication, lpw.detect_platform = FakeApp, (lambda: "linux")   # not the real clipboard
+        # the snapshot goes through acadia_gui.clipboard (asynchronous on WSL); stub it here so
+        # the test never touches the real clipboard
+        real_copy = lpw.copy_image_to_clipboard
+        lpw.copy_image_to_clipboard = lambda image, label="": got.update(image=image)
         try:
             lp.snapshot_current_plot()
         finally:
-            lpw.QApplication, lpw.detect_platform = real_app, real_platform
+            lpw.copy_image_to_clipboard = real_copy
         image = got.get("image")
         s.check("snapshot", image is not None and not image.isNull() and image.width() > 100)
         for theme in ("dark", "light"):
@@ -1237,22 +1230,19 @@ def section_instruments(s):
 
 
 def section_sequence(s):
-    """SeeQuence: tracing, the Control flow panel, A buttons, the drawing limit, the tabs above
-    the plot, the step slider and the arrow keys."""
+    """SeeQuence: tracing, the Control flow panel (pin a row, then its A button back to auto),
+    the point slider under the plot, its box and the arrow keys."""
     try:
-        from acadia_qmsmt.sequence_viz.plotting import branch_regions, tab_row, tab_transform
+        from acadia_qmsmt.sequence_viz import trace_folder  # noqa: F401
     except Exception as exc:
         print(f"      skipped: acadia_qmsmt.sequence_viz not available ({exc})")
         return
     from PyQt5.QtCore import QEvent, QPoint, Qt
     from PyQt5.QtGui import QKeyEvent, QMouseEvent
     from PyQt5.QtTest import QTest
-    from PyQt5.QtWidgets import QComboBox, QGroupBox, QLabel, QSpinBox, QToolButton
-    from matplotlib.backend_bases import MouseEvent
-    from acadia_gui.gui import sequence_view
+    from PyQt5.QtWidgets import QComboBox, QSpinBox
     from acadia_gui.gui.center_view import SEQUENCE
-    error = s.fx.make_sequence_folders(("loop_2", "test_true", "test_false_nospec", "rb_stream",
-                                        "xeb_cycle_cz"))
+    error = s.fx.make_sequence_folders(("loop_2", "test_true", "rb_stream", "nested_cool_2x2"))
     s.check("sequence test folders built off hardware", error is None, error or "")
     win = s.browser(size=(1800, 1000))
     cv = win.center_view
@@ -1277,7 +1267,7 @@ def section_sequence(s):
             s.check(f"trace {name}: no __pycache__ written into the run",
                     not os.path.isdir(os.path.join(folder, "__pycache__")))
 
-    # Control flow panel: one row per construct; every pin, then back to auto, draws the original
+    # Control flow panel: one control per construct; pin each, then its A button restores auto
     n_rows = n_pins = 0
     for folder in s.fx.seq_folders:
         tr = load(folder)
@@ -1289,121 +1279,35 @@ def section_sequence(s):
                 sw.flow_group.isVisible() == bool(entries))
         if not entries:
             continue
-        s.check(f"{name}: one row per construct", len(sw._flow_rows) == len(entries))
+        s.check(f"{name}: one control per construct",
+                all(e["key"] in sw._flow_widgets for e in entries))
         base = layout(tr)
         for e in entries:
-            n_rows += 1
-            label, field = sw._flow_rows[e["key"]]
-            s.check(f"{name} {e['tag']}: row starts with its tag", label.text().strip().startswith(e["tag"]))
-            if not (e["settable"] and e["reached"]):
-                s.check(f"{name} {e['tag']}: read-only row is a label", isinstance(field, QLabel)
-                        or not e["reached"])
+            if not e.get("settable", True):
                 continue
-            button = field.parentWidget().findChild(QToolButton)
+            n_rows += 1
+            field, button = sw._flow_widgets[e["key"]], sw._flow_auto[e["key"]]
+            s.check(f"{name} {e['key']}: A disabled before any pin", not button.isEnabled())
             if isinstance(field, QComboBox):
                 field.setCurrentIndex(2 if e["taken"] else 1)
             else:
-                field.setValue(min((e["count"] or 1) + 1, field.maximum()))
-            s.pump(0.05)
-            st = tr.flow_state.get(e["key"])
-            s.check(f"{name} {e['tag']}: pinned", st is not None and st["source"] == "pinned", str(st))
-            s.check(f"{name} {e['tag']}: A button enabled while pinned", button is not None and button.isEnabled())
+                field.setValue(min(int(e["count"] or 1) + 1, field.maximum()))
+            s.pump(0.2)
+            # a pin can change how many executions there are, and the panel then rebuilds its
+            # rows: always take the row's CURRENT button
+            button = sw._flow_auto[e["key"]]
+            pinned = e["key"] in tr.loop_counts or e["key"] in tr.path_choices
+            s.check(f"{name} {e['key']}: pinned, A enabled", pinned and button.isEnabled())
             button.click()
-            s.pump(0.05)
+            s.pump(0.3)
             n_pins += 1
-            s.check(f"{name} {e['tag']}: A goes back to auto and the original drawing",
+            button = sw._flow_auto[e["key"]]
+            s.check(f"{name} {e['key']}: A goes back to auto and the original drawing",
                     layout(tr) == base and not tr.loop_counts and not tr.path_choices
                     and not button.isEnabled())
     s.check("rows and pins exercised", n_rows > 0 and n_pins > 0, f"{n_rows} rows, {n_pins} pins")
 
-    # the drawing limit: a count that would draw too many blocks is lowered, other pins refused
-    loop = next((f for f in s.fx.seq_folders if "loop_2" in f), None)
-    if loop is not None:
-        tr = load(loop)
-        key = next(iter(sw._flow_rows))
-        field = sw._flow_rows[key][1]
-        limit = sequence_view.MAX_DRAWN_BLOCKS
-        sequence_view.MAX_DRAWN_BLOCKS = len(tr.placements) + 6
-        try:
-            field.setValue(100)
-            s.pump(0.2)
-            s.check("limit: a pass count is lowered to what fits", 1 < field.value() < 100
-                    and len(tr.placements) <= sequence_view.MAX_DRAWN_BLOCKS
-                    and "most that can be drawn" in sw.status.text(), f"{field.value()} passes")
-        finally:
-            sequence_view.MAX_DRAWN_BLOCKS = limit
-        field.parentWidget().findChild(QToolButton).click()
-        s.pump(0.1)
-    test = next((f for f in s.fx.seq_folders if "test_true" in f), None)
-    if test is not None:
-        tr = load(test)
-        key = next(iter(sw._flow_rows))
-        field = sw._flow_rows[key][1]
-        field.setCurrentIndex(2)                          # skipped: fewer blocks, kept
-        s.pump(0.1)
-        limit = sequence_view.MAX_DRAWN_BLOCKS
-        sequence_view.MAX_DRAWN_BLOCKS = 1
-        try:
-            field.setCurrentIndex(1)                      # runs: more blocks, refused
-            s.pump(0.1)
-            s.check("limit: a pin that adds blocks is refused, the box shows the old value",
-                    field.currentIndex() == 2 and sw.status.text().startswith("Not applied"))
-        finally:
-            sequence_view.MAX_DRAWN_BLOCKS = limit
-        field.setCurrentIndex(0)
-        s.pump(0.1)
-
-    # tabs above the plot: one row per level, no overlaps, hover, click edits the row
-    nested = next((f for f in s.fx.seq_folders if "xeb_cycle_cz" in f), None)
-    if nested is not None:
-        tr = load(nested)
-        ax = sw.view.ax
-        sw.canvas.draw()
-        tabs = ax._seqviz_tabs
-
-        def tab_px(tab):
-            b, h = tab_row(tab["level"], ax._seqviz_tab_levels)
-            (x0, y0), (x1, y1) = tab_transform(ax).transform([(tab["x0"], b), (tab["x1"], b + h)])
-            return x0, y0, x1, y1
-        boxes = [tab_px(t) for t in tabs]
-        overlap = sum(1 for i, p in enumerate(boxes) for q in boxes[i + 1:]
-                      if min(p[2], q[2]) - max(p[0], q[0]) > 0.5 and min(p[3], q[3]) - max(p[1], q[1]) > 0.5)
-        s.check("tabs: one per box, one row per nesting level",
-                len(tabs) == len(branch_regions(tr)) and ax._seqviz_tab_levels >= 2,
-                f"{len(tabs)} tabs, {ax._seqviz_tab_levels} rows")
-        s.check("tabs: none overlap", overlap == 0)
-        settable = [t for t in tabs if isinstance(sw._flow_rows[t["key"]][1], (QComboBox, QSpinBox))]
-        if settable:
-            tab = settable[0]
-            x0, y0, x1, y1 = tab_px(tab)
-            mid = ((x0 + x1) / 2, (y0 + y1) / 2)
-            sw.canvas.callbacks.process("motion_notify_event",
-                                        MouseEvent("motion_notify_event", sw.canvas, *mid))
-            s.pump(0.1)
-            s.check("tabs: hover shows the caption", sw.view._hover.get_visible()
-                    and "click to change" in sw.view._hover.get_text(), sw.view._hover.get_text())
-            xlim = sw.view.xlim_ns
-            sw.canvas.callbacks.process("button_press_event",
-                                        MouseEvent("button_press_event", sw.canvas, *mid, button=1))
-            s.pump(0.2)
-            menu = sw._flow_menu
-            s.check("tabs: a click opens the menu and does not zoom", menu.isVisible() and sw.view.xlim_ns == xlim)
-            field = sw._flow_rows[tab["key"]][1]
-            if isinstance(field, QComboBox):
-                next(a for a in menu.actions() if a.isCheckable() and a.text() == "skipped").trigger()
-                s.pump(0.2)
-                s.check("tabs: the menu pins through the row", field.currentIndex() == 2)
-                field.setCurrentIndex(0)
-            else:
-                spin = menu.findChild(QSpinBox)
-                spin.setValue(spin.value() + 2)
-                s.pump(0.2)
-                s.check("tabs: the menu pins through the row", field.value() == spin.value())
-                field.setValue(field.minimum())
-            menu.close()
-            s.pump(0.2)
-
-    # the step slider, its box and the arrow keys (a run with several sweep steps)
+    # the point slider, its box and the arrow keys (a run with several sweep points)
     stepped = None
     for folder in (s.fx.runs if not s.fx.demo else []):
         tr = load(folder)
@@ -1411,28 +1315,26 @@ def section_sequence(s):
             stepped = folder
             break
     if stepped is None:
-        print("      (no given run has 3 or more sweep steps: the step slider is not checked;"
+        print("      (no given run has 3 or more sweep points: the point slider is not checked;"
               " give one with --runs)")
     else:
         n = sw.trace.n_points
-        tracer = next(g for g in sw.options.widget().findChildren(QGroupBox) if g.title() == "Tracer")
-        s.check("Tracer group has no step box", not tracer.findChildren(QSpinBox))
         bar = sw.step_scroll
-        s.check("step slider under the plot, enabled, box beside it",
-                bar.isEnabled() and bar.maximum() == n - 1 == sw.step.maximum())
+        s.check("point slider under the plot, enabled, box beside it",
+                bar.isEnabled() and bar.maximum() == n - 1 == sw.point.maximum(), f"{n} points")
         QTest.mouseClick(bar, Qt.LeftButton, Qt.NoModifier, QPoint(int(bar.width() * 0.75), bar.height() // 2))
         s.pump(0.3)
-        s.check("a click on the slider jumps there", abs(sw.step.value() - 0.75 * (n - 1)) <= max(n // 20, 2)
-                and sw.trace.point == sw.step.value(), f"step {sw.step.value()} of {n}")
+        s.check("a click on the slider jumps there", abs(sw.point.value() - 0.75 * (n - 1)) <= max(n // 20, 2)
+                and sw.trace.point == sw.point.value(), f"point {sw.point.value()} of {n}")
         y = bar.height() // 2
         QTest.mousePress(bar, Qt.LeftButton, Qt.NoModifier, QPoint(int(bar.width() * 0.1), y))
         s.app.sendEvent(bar, QMouseEvent(QEvent.MouseMove, QPoint(int(bar.width() * 0.5), y),
                                          Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
         QTest.mouseRelease(bar, Qt.LeftButton, Qt.NoModifier, QPoint(int(bar.width() * 0.5), y))
         s.pump(0.3)
-        s.check("a drag on the slider follows the cursor", abs(sw.step.value() - 0.5 * (n - 1)) <= max(n // 20, 2),
-                f"step {sw.step.value()}")
-        sw.step.setValue(1)
+        s.check("a drag on the slider follows the cursor", abs(sw.point.value() - 0.5 * (n - 1)) <= max(n // 20, 2),
+                f"point {sw.point.value()}")
+        sw.point.setValue(1)
         s.pump(0.2)
         s.check("the box moves the slider", bar.value() == 1 and sw.trace.point == 1)
 
@@ -1444,10 +1346,10 @@ def section_sequence(s):
         right = sw.trace.point
         key(Qt.Key_Left)
         s.check("Right / Left on the plot step through the sweep", (right, sw.trace.point) == (2, 1))
-        sw.step.setValue(0)
+        sw.point.setValue(0)
         s.pump(0.2)
         key(Qt.Key_Left)
-        s.check("Left at the first step stays", sw.trace.point == 0)
+        s.check("Left at the first point stays", sw.trace.point == 0)
     s.close(win)
 
 
