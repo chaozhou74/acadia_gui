@@ -199,8 +199,8 @@ instrument view and tracker, live loading, iteration window) with only these add
 - **WSL backend by GUI scale**: Wayland at scale 1, xcb otherwise (clicks inside Wayland popups
   land in the wrong place when Qt scaling is on), with dropdown lists drawn inside the window and
   closed menus removed at once (`gui/inline_combo.py`, `safety.install_fast_popup_close`).
-- **Diagnostics**: a rotating log in `~/.cache/acadia_gui/` and the Python stack of any GUI stall
-  over 1 s (`safety.UiStallWatchdog`).
+- **Log file**: the log is also kept in a rotating file in `~/.cache/acadia_gui/` (nothing extra
+  in the GUI window).
 - Theme / scale changes write only their own key to the config (writing the dict cached at start
   wiped keys set since, e.g. the auto-jump toggle); a live tick waits at least as long as the last
   one took before the next; the plot list is refilled without plotting twice.

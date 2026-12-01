@@ -3,18 +3,14 @@
 * `install_excepthook`: under PyQt5 >= 5.5 an exception escaping any Qt slot/timer callback calls
   qFatal() and aborts the whole app unless `sys.excepthook` has been replaced. A single bug in one
   button handler must not take the browser down, so unhandled exceptions are logged instead.
-* `UiStallWatchdog`: if the GUI thread is blocked for more than a couple of seconds, log the
-  Python stack it is stuck in, so any future freeze names its own cause in the GUI log.
 """
 import os
 import sys
-import time
 import logging
-import threading
 import traceback
 from pathlib import Path
 
-from PyQt5.QtCore import QObject, QTimer
+from PyQt5.QtCore import QObject
 
 logger = logging.getLogger("acadia_gui")
 
@@ -42,8 +38,8 @@ LOG_FILE = Path.home() / ".cache" / "acadia_gui" / "acadia_gui.log"
 
 
 def install_file_log(path=LOG_FILE):
-    """Also write INFO+ messages (incl. freeze stacks from the watchdog) to a rotating log file,
-    so a freeze or error can be diagnosed after the fact, without the GUI log window open."""
+    """Also write INFO+ messages to a rotating log file, so an error can be diagnosed after
+    the fact, without the GUI log window open."""
     from logging.handlers import RotatingFileHandler
     root = logging.getLogger()
     if any(getattr(h, "_acadia_file_log", False) for h in root.handlers):
@@ -139,37 +135,3 @@ class DialogCenterer(QObject):
                     dialog.move(target)
         except RuntimeError:      # dialog already deleted
             pass
-
-
-class UiStallWatchdog(QObject):
-    """Logs the GUI thread's Python stack whenever it stops processing events for > threshold."""
-
-    def __init__(self, parent=None, threshold_s=1.0, beat_ms=200):
-        super().__init__(parent)
-        self.threshold_s = threshold_s
-        self._last_beat = time.monotonic()
-        self._gui_thread_id = threading.get_ident()
-        self._stop = threading.Event()
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._beat)
-        self._timer.start(beat_ms)
-        self._thread = threading.Thread(target=self._watch, name="acadia-ui-watchdog", daemon=True)
-        self._thread.start()
-
-    def _beat(self):
-        self._last_beat = time.monotonic()
-
-    def _watch(self):
-        reported_for = None
-        while not self._stop.wait(0.5):
-            beat = self._last_beat
-            blocked = time.monotonic() - beat
-            if blocked > self.threshold_s and reported_for != beat:
-                reported_for = beat         # one report per stall
-                frame = sys._current_frames().get(self._gui_thread_id)
-                stack = "".join(traceback.format_stack(frame)[-12:]) if frame else "(no frame)"
-                logger.warning(f"GUI blocked for {blocked:.1f} s so far, in:\n{stack}")
-
-    def stop(self):
-        self._stop.set()
-        self._timer.stop()

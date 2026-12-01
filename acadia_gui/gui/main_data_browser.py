@@ -19,7 +19,7 @@ from acadia_gui.gui.center_view import CenterView
 from acadia_gui import THEME_PATH
 from acadia_gui.utils import set_qt_scaling, load_user_config, get_qt_scaling, update_user_config
 from acadia_gui.icons import ICON_PATH, set_icon_color, icon_color_for_theme
-from acadia_gui.safety import (install_excepthook, install_file_log, UiStallWatchdog, DialogCenterer,
+from acadia_gui.safety import (install_excepthook, install_file_log, DialogCenterer,
                                install_fast_popup_close)
 from acadia_gui.gui.inline_combo import install_inline_combo_popups
 from acadia_qmsmt.utils.path_adapter import detect_platform
@@ -176,10 +176,9 @@ class DataBrowser(QMainWindow):
         handler.setLevel(logging.DEBUG)
         logging.getLogger().addHandler(handler)
         logging.getLogger().setLevel(logging_level)
-        # diagnostics: a rotating log file (~/.cache/acadia_gui) and the Python stack of any
-        # GUI-thread stall longer than 1 s, so a freeze names its own cause after the fact
+        # also keep the log in a rotating file (~/.cache/acadia_gui), so an error can be read
+        # after the fact without the GUI log window open
         install_file_log()
-        self.stall_watchdog = UiStallWatchdog(self)
         # WSL: dialogs centred on this window, dropdown lists drawn inside the window and
         # closed menus removed at once (WSLg popups misbehave at a GUI scale other than 1)
         self._dialog_centerer = DialogCenterer(self)
@@ -421,7 +420,6 @@ class DataBrowser(QMainWindow):
     def shutdown(self):
         """Stop the timers and the folder-monitor thread (safe to call more than once). Child
         widgets get no closeEvent, so this is what stops them when the window closes."""
-        self.stall_watchdog.stop()
         self.folder_tree._pause_monitoring()      # keeps the auto-jump setting as it is
         self.center_view.live.live_plot.timer.stop()
         self.right_tabs.log_tab.timer.stop()
