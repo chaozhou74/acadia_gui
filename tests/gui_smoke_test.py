@@ -1320,8 +1320,10 @@ def section_sequence(s):
     else:
         n = sw.trace.n_points
         bar = sw.step_scroll
-        s.check("point slider under the plot, enabled, box beside it",
+        s.check("point slider under the plot and point box in the Trace group, same range",
                 bar.isEnabled() and bar.maximum() == n - 1 == sw.point.maximum(), f"{n} points")
+        s.check("read-out beside the slider says point / last point",
+                sw.point_readout.text() == f"{sw.point.value()} / {n - 1}", sw.point_readout.text())
         QTest.mouseClick(bar, Qt.LeftButton, Qt.NoModifier, QPoint(int(bar.width() * 0.75), bar.height() // 2))
         s.pump(0.3)
         s.check("a click on the slider jumps there", abs(sw.point.value() - 0.75 * (n - 1)) <= max(n // 20, 2)
@@ -1336,7 +1338,8 @@ def section_sequence(s):
                 f"point {sw.point.value()}")
         sw.point.setValue(1)
         s.pump(0.2)
-        s.check("the box moves the slider", bar.value() == 1 and sw.trace.point == 1)
+        s.check("the box moves the slider and the read-out", bar.value() == 1 and sw.trace.point == 1
+                and sw.point_readout.text() == f"1 / {n - 1}", sw.point_readout.text())
 
         def key(k):
             for kind in (QEvent.KeyPress, QEvent.KeyRelease):

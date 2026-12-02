@@ -238,6 +238,9 @@ class SequenceWidget(QWidget):
         self.step_scroll.setPageStep(1)
         self.step_scroll.setToolTip(POINT_TIP)
         self.step_scroll.setEnabled(False)
+        # "point / last point" beside the slider; the box to type one is in the Trace group
+        self.point_readout = QLabel("0 / 0")
+        self.point_readout.setToolTip(POINT_TIP)
         # the Registers panel is rebuilt from the trace on every reload; these hold
         # its live widgets by register name (spin boxes for settable lengths, labels
         # for the auto-resolved read-outs)
@@ -377,6 +380,9 @@ class SequenceWidget(QWidget):
             return f
 
         trace_box = QVBoxLayout()
+        point_label = QLabel("point")            # a QLabel so its text is hoverable
+        point_label.setToolTip(POINT_TIP)
+        trace_box.addLayout(form((point_label, self.point)))
         trace_box.addWidget(self.saved_qmsmt)
         trace_box.addWidget(self.one_shot_per_setting)
         trace_box.addWidget(self.reload_button)
@@ -474,12 +480,12 @@ class SequenceWidget(QWidget):
         step_row = QHBoxLayout()
         step_row.setContentsMargins(4, 2, 0, 2)
         step_row.setSpacing(8)
-        point_label = QLabel("Sweep point:")     # a QLabel so its text is hoverable
-        point_label.setToolTip(POINT_TIP)
-        step_row.addWidget(point_label)
+        slider_label = QLabel("Sweep point:")    # a QLabel so its text is hoverable
+        slider_label.setToolTip(POINT_TIP)
+        step_row.addWidget(slider_label)
         step_row.addWidget(self.step_scroll, stretch=1)
-        step_row.addWidget(self.point)
-        self.step_scroll.setMinimumHeight(self.point.sizeHint().height())   # bead centred on the box
+        step_row.addWidget(self.point_readout)
+        self.step_scroll.setMinimumHeight(self.point.sizeHint().height())
         canvas_pane.addLayout(step_row, 2, 0, 1, 2)
         # Left / Right on the plot step through the points (the plot takes focus on a click)
         self.canvas.setFocusPolicy(Qt.ClickFocus)
@@ -510,6 +516,7 @@ class SequenceWidget(QWidget):
         self.jump.currentIndexChanged.connect(self._jump_to_block)
         self.point.valueChanged.connect(self._select_point)
         self.point.valueChanged.connect(self.step_scroll.setValue)
+        self.point.valueChanged.connect(self._show_point)
         self.step_scroll.valueChanged.connect(self.point.setValue)
         self.canvas.installEventFilter(self)
         self.time_scroll.valueChanged.connect(self._scroll_to)
@@ -586,6 +593,7 @@ class SequenceWidget(QWidget):
         self.step_scroll.setValue(wanted)
         self.step_scroll.blockSignals(False)
         self.step_scroll.setEnabled(self.point.maximum() > 0)
+        self._show_point()
         # The spin box deliberately keeps the point you were reading across a reload -- but a
         # freshly traced folder holds point 0, so SHOWING that number is not enough: the trace has
         # to be moved to it. Otherwise the panel labels point 0's data with someone else's index
@@ -609,6 +617,7 @@ class SequenceWidget(QWidget):
         self.canvas.draw_idle()
         self.jump.clear()
         self.step_scroll.setEnabled(False)
+        self.point_readout.setText("")
         self._syncing_scroll = True
         self.time_scroll.setEnabled(False)
         self._syncing_scroll = False
@@ -638,6 +647,10 @@ class SequenceWidget(QWidget):
                 + self.options.verticalScrollBar().sizeHint().width()
                 + 2 * self.options.frameWidth())
         self.options.setMinimumWidth(need)
+
+    def _show_point(self, *_):
+        """The read-out beside the slider: this point / the last one."""
+        self.point_readout.setText(f"{self.point.value()} / {self.point.maximum()}")
 
     def eventFilter(self, obj, event):
         """Left / Right on the plot step through the sweep points."""

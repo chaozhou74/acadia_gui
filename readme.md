@@ -205,7 +205,8 @@ instrument view and tracker, live loading, iteration window) with only these add
   wiped keys set since, e.g. the auto-jump toggle); a live tick waits at least as long as the last
   one took before the next; the plot list is refilled without plotting twice.
 - **SeeQuence panel** is the `frozone` one (it reads the `frozone` qmsmt engine), with Chao's point
-  slider, Left/Right stepping, "A" (back to auto) buttons and "absolute" default added.
+  slider under the plot (the point box stays in the Trace group), Left/Right stepping, "A" (back
+  to auto) buttons and "absolute" default added.
 
 ## SeeQuence: loaded settings and feedback paths
 
