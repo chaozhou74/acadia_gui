@@ -1141,7 +1141,7 @@ class LivePlotWidget(QWidget):
                     rate_str = f"{time_per_iter_ms * 1000:.1f} µs/it"
                 else:
                     rate_str = f"{time_per_iter_ms:.1f} ms/it"
-                if finished:  # no ETA to give
+                if rescale:  # the bar counts what ran, so there is no remaining time to give
                     fmt = f"{count_txt} | {elapsed_str} | {rate_str}"
                 else:
                     fmt = f"{count_txt} | {elapsed_str} < {remaining_str} | {rate_str}"
