@@ -43,13 +43,13 @@ from matplotlib.figure import Figure
 from acadia_gui.gui.data_folder_view import (DATAFOLDER_INDICATOR_FILE, TRASH_FOLDER_NAME, scan_tree,
                                              scan_threads_for)
 from acadia_gui.icons import get_icon
-from acadia_gui.utils import load_user_config, update_user_config
+from acadia_gui.utils import load_user_config, update_user_config, atomic_write_json
 
 logger = logging.getLogger(__name__)
 
 RECORD_NAME = ".instrument_tracking_record.json"
 PARAMS_FILE = "inst_params.json"
-RECORD_VERSION = 2                    # 2: with the runs each instrument is saved in
+RECORD_VERSION = 3                    # 2: with the runs each instrument is saved in; 3: with the skipped runs
 PRESENCE = "(saved)"                  # the pseudo parameter "<instrument>.(saved)": it went missing, or came back
 CONFIG_KEY = "instrument_tracker"     # settings in the GUI config
 DEFAULT_K = 5.0                       # default threshold, in units of each parameter's jitter
@@ -84,10 +84,14 @@ def _is_number(value):
 def _read_params(path):
     try:
         with open(path) as f:
-            return _flatten(json.load(f))
+            params = json.load(f)
     except (OSError, ValueError) as e:
         logger.debug(f"Instrument tracker: skipped {path}: {e}")
         return None
+    if not isinstance(params, dict):    # valid JSON of another shape, e.g. []
+        logger.debug(f"Instrument tracker: skipped {path}: not a dictionary of instruments")
+        return None
+    return _flatten(params)
 
 
 def _stat_mtime(path):
@@ -104,39 +108,65 @@ def load_record(root):
             record = json.load(f)
     except (OSError, ValueError):
         return None
-    if record.get("version") != RECORD_VERSION:
-        return None
-    return record
+    return record if _valid_record(record) else None
+
+
+def _valid_record(record):
+    """Whether a loaded record has the shape track() writes; anything else is rebuilt."""
+    try:
+        if not isinstance(record, dict) or record.get("version") != RECORD_VERSION:
+            return False
+        runs, series, presence = record["runs"], record["series"], record["presence"]
+        skipped = record["skipped"]
+        if not (isinstance(runs, list) and isinstance(series, dict) and isinstance(presence, dict)
+                and isinstance(skipped, list)):
+            return False
+        for rel, t, _m in skipped:
+            if not isinstance(rel, str) or not _is_number(t):
+                return False
+        times = []
+        for run in runs:
+            rel, t, _m = run
+            if not isinstance(rel, str) or not _is_number(t):
+                return False
+            times.append(t)
+        if any(b < a for a, b in zip(times, times[1:])):
+            return False
+        n = len(runs)
+        for points in series.values():
+            indices = [i for i, _value in points]
+            if any(not isinstance(i, int) or not 0 <= i < n for i in indices) or indices != sorted(set(indices)):
+                return False
+        for spans in presence.values():
+            if any(not (isinstance(a, int) and isinstance(b, int) and 0 <= a < b <= n) for a, b in spans):
+                return False
+        return True
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def save_record(root, record):
     """Write the record into ``root`` atomically (temporary file, then rename). Returns the error
     text, or None."""
-    path = os.path.join(root, RECORD_NAME)
-    tmp = f"{path}.{os.getpid()}.tmp"
     try:
-        with open(tmp, "w") as f:
-            json.dump(record, f, separators=(",", ":"))
-        os.replace(tmp, path)
+        atomic_write_json(os.path.join(root, RECORD_NAME), record, separators=(",", ":"))
         return None
     except OSError as e:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
         return f"{type(e).__name__}: {e}"
 
 
 def track(root, previous=None, progress=None, stop_event=None):
     """Read the instrument parameters of every run under ``root`` into a record.
 
-    With a ``previous`` record whose runs are all still there, unchanged and older than every new
-    run, only the new runs are read; otherwise everything is. ``progress(text)`` reports the steps.
+    With a ``previous`` record whose runs are all still there with the same time and parameter
+    file, and older than every new run, only the new runs are read; otherwise everything is. Runs
+    skipped before (unreadable parameter file) are read again only when that file changed. ``progress(text)`` reports the steps.
 
     :return: ``{"version", "tracked_at", "runs": [[relative path, time, params mtime], ...] in time
         order, "series": {parameter: [[run index, value], ...] where the value differs from the
         previous run}, "presence": {instrument: [[first run, last run + 1], ...] the spans of runs
-        it is saved in}}``, or None if stopped.
+        it is saved in}, "skipped": [[relative path, time, params mtime], ...] runs whose parameter
+        file could not be read}``, or None if stopped.
     """
     say = progress or (lambda text: None)
     say("Finding the runs")
@@ -151,21 +181,30 @@ def track(root, previous=None, progress=None, stop_event=None):
     found = sorted(((runs[p], os.path.relpath(p, root), m) for p, m in zip(paths, mtimes)
                     if m is not None), key=lambda r: (r[0], r[1]))
 
+    # Runs whose parameter file could not be read are remembered with their file time, and read
+    # again only when that file changes; otherwise each refresh would count them as new, and one
+    # such run older than the newest good run made every refresh re-read every run.
+    now = {rel: (t, m) for t, rel, m in found}
+    skipped_before = {rel: (t, m) for rel, t, m in previous.get("skipped", [])} if previous else {}
+    still_skipped = [[rel, t, m] for rel, (t, m) in skipped_before.items() if now.get(rel) == (t, m)]
     usable = previous is not None and previous.get("runs")
     if usable:
         old = {rel: (t, m) for rel, t, m in previous["runs"]}
-        now = {rel: (t, m) for t, rel, m in found}
         last_time = previous["runs"][-1][1]
-        usable = (all(rel in now and now[rel][1] == m for rel, (t, m) in old.items())
-                  and all(t >= last_time for t, rel, m in found if rel not in old))
+        candidates = [(t, rel, m) for t, rel, m in found
+                      if rel not in old and skipped_before.get(rel) != (t, m)]
+        usable = (all(rel in now and now[rel] == (t, m) for rel, (t, m) in old.items())
+                  and all(t >= last_time for t, rel, m in candidates))
     if usable:
         record = {"version": RECORD_VERSION, "runs": [list(r) for r in previous["runs"]],
                   "series": {k: [list(p) for p in v] for k, v in previous["series"].items()},
-                  "presence": {k: [list(p) for p in v] for k, v in previous["presence"].items()}}
-        new = [(t, rel, m) for t, rel, m in found if rel not in old]
+                  "presence": {k: [list(p) for p in v] for k, v in previous["presence"].items()},
+                  "skipped": still_skipped}
+        new = candidates
     else:
-        record = {"version": RECORD_VERSION, "runs": [], "series": {}, "presence": {}}
-        new = found
+        record = {"version": RECORD_VERSION, "runs": [], "series": {}, "presence": {},
+                  "skipped": still_skipped}
+        new = [(t, rel, m) for t, rel, m in found if skipped_before.get(rel) != (t, m)]
     last = {k: v[-1][1] for k, v in record["series"].items()}
     say(f"Reading {len(new)} new runs" if usable else f"Reading {len(new)} runs")
     with ThreadPoolExecutor(threads) as pool:
@@ -174,6 +213,7 @@ def track(root, previous=None, progress=None, stop_event=None):
             if stop_event is not None and stop_event.is_set():
                 return None
             if values is None:
+                record["skipped"].append([rel, t, m])
                 continue
             index = len(record["runs"])
             record["runs"].append([rel, t, m])

@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import logging
 import json
+import tempfile
 from pathlib import Path
 
 from PyQt5.QtCore import Qt, QSize
@@ -324,16 +325,34 @@ def load_user_config():
         logger.warning(f"Could not read user config ({CONFIG_PATH}): {e}")
     return {}
 
-def save_user_config(config):
+def atomic_write_json(path, data, **dump_kwargs):
+    """Write `data` as JSON to `path` through a temporary file in the same folder and a rename,
+    so a reader never sees a half-written file and an interrupted write leaves the old one."""
+    path = os.path.abspath(path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=os.path.basename(path) + ".", suffix=".tmp")
     try:
-        with open(CONFIG_PATH, "w") as f:
-            json.dump(config, f, indent=2)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, **dump_kwargs)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def save_user_config(config):
+    """Write the whole config. To change some keys use update_user_config, which keeps keys
+    saved meanwhile by other parts of the browser."""
+    try:
+        atomic_write_json(CONFIG_PATH, config, indent=2)
     except Exception as e:
         logger.warning(f"Could not write user config ({CONFIG_PATH}): {e}")
 
 
 def update_user_config(**kwargs):
-    """Merge key/values into the persisted user config and save it."""
+    """Merge key/values into the persisted user config (as it is on disk now) and save it."""
     config = load_user_config()
     config.update(kwargs)
     save_user_config(config)

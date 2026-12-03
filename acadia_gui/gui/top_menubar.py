@@ -1,18 +1,19 @@
 import psutil
 import os
+import time
 import subprocess
 from pathlib import Path
 import logging
 
 
-from PyQt5.QtWidgets import QMenuBar, QAction, QLabel, QApplication, QTextEdit, QWidget, QVBoxLayout, QFrame, QToolButton, QHBoxLayout, QInputDialog, QMessageBox
+from PyQt5.QtWidgets import QMenuBar, QAction, QLabel, QApplication, QTextEdit, QWidget, QVBoxLayout, QFrame, QToolButton, QHBoxLayout, QInputDialog, QMessageBox, QPushButton
 from PyQt5.QtCore import QTimer, Qt, QUrl, pyqtSignal
 from PyQt5.QtGui import QIcon, QDesktopServices
 
 
 from acadia_gui import THEME_PATH, CONFIG_PATH
 from acadia_gui.icons import get_icon
-from acadia_gui.utils import load_user_config, save_user_config
+from acadia_gui.utils import load_user_config, update_user_config
 from acadia_qmsmt.utils.path_adapter import detect_platform, to_windows_path
 
 MEM_THRES_MEDIUM = 3 # threshold for medium memory usage, in GB
@@ -118,9 +119,15 @@ class AppMenuBar(QMenuBar):
             self.mem_textbox.setMinimumWidth(250)
             self.mem_textbox.setMinimumHeight(250)
 
+            # the breakdown walks every object each panel holds (a loaded run's data included), so it
+            # is computed when the popup opens and on Refresh, not on the 1 s memory-label timer
+            self.mem_refresh_button = QPushButton("Refresh")
+            self.mem_refresh_button.clicked.connect(self.update_mem_pop_text)
+
             layout = QVBoxLayout(self.mem_popup)
             layout.setContentsMargins(3, 3, 3, 3)
             layout.addWidget(self.mem_textbox)
+            layout.addWidget(self.mem_refresh_button)
 
         self.update_memory_label()
         self.updateGeometry()
@@ -168,9 +175,8 @@ class AppMenuBar(QMenuBar):
     def set_theme(self, theme_name: str, save=True):
         if self.apply_theme_callback:
             self.apply_theme_callback(theme_name)
-        if save:
-            self.config["theme"] = theme_name
-            save_user_config(self.config)
+        if save:   # only this key, against the settings on disk: others may have changed since startup
+            self.config = update_user_config(theme=theme_name)
 
     def update_memory_label(self):
         mem_bytes = psutil.Process(os.getpid()).memory_info().rss
@@ -190,9 +196,6 @@ class AppMenuBar(QMenuBar):
             self.mem_label.setStyleSheet("")
 
         self.mem_label.setText(f"Memory: {mem_gb:.2f} GB")
-
-        if asizeof and self.mem_popup.isVisible():
-            self.update_mem_pop_text()
 
     def get_tab_memory_usage(self):
         if self.parent_window is None:
@@ -227,6 +230,7 @@ class AppMenuBar(QMenuBar):
         return "\n".join(result_lines)
 
     def update_mem_pop_text(self):
+        start = time.perf_counter()
 
         # Count number of live QObjects
         num_qobjects = count_qobjects()
@@ -236,6 +240,8 @@ class AppMenuBar(QMenuBar):
 
         message = f"--- Numer of Qt QObjects : {num_qobjects} ---\n\n"
         message += py_mem_msg
+        message += (f"\n\nMeasured at {time.strftime('%H:%M:%S')} "
+                    f"({time.perf_counter() - start:.2f} s); Refresh to measure again")
         if len(message) > 3000:
             message = message[:3000] + "\n... (truncated)"
         self.mem_textbox.setText(message)
@@ -298,15 +304,14 @@ class AppMenuBar(QMenuBar):
         QMessageBox.information(self, "Help", f"Could not open the acadia_gui readme. {where}")
 
     def change_gui_scaling(self):
-        current_scale = float(self.config.get("scale_factor", "1.0"))
+        current_scale = float(load_user_config().get("scale_factor") or 1.0)
         new_scale, ok = QInputDialog.getDouble(
             self, "Set GUI Scaling Factor",
             "Recommended values:\n1.0 for 1080p\n1.2 for 2K\n2 for 4K",
             value=current_scale, min=0.5, max=4.0, decimals=1
         )
         if ok:
-            self.config["scale_factor"] = str(new_scale)
-            save_user_config(self.config)
+            self.config = update_user_config(scale_factor=str(new_scale))
             QMessageBox.information(self, "Restart Required", "Restart the application to apply new scaling.\n\n"
                                     f"If the GUI becomes unusable, "
                                     f"manually edit the value of `scale_factor` in `{CONFIG_PATH}`")

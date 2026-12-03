@@ -114,9 +114,25 @@ class FigureDisplayWidget(QWidget):
             whatever pictures they contain.
         """
         self.folder_path = folder_path
-        self.png_paths = self._image_paths(folder_path)
         self._pixmaps = {}      # each click re-reads the folder's pictures, once
+        # refill the picture list without its selection signal (which would show picture 0 as
+        # soon as the first name is added); the picture is shown once, below
+        self.figure_selector.blockSignals(True)
         self.figure_selector.clear()
+        self.figure_selector.blockSignals(False)
+        try:
+            self.png_paths = self._image_paths(folder_path)
+        except OSError as e:    # no read permission, deleted meanwhile, network share not answering
+            self.png_paths = []
+            self.live_plot.stop()
+            self.stack.setCurrentIndex(0)
+            self._full_folder_path = folder_path
+            self._update_folder_label()
+            self.load_pickle_button.setEnabled(False)
+            self.switch_to_live_button.setEnabled(False)
+            self.image_label.setText(f"Cannot read this folder: {e.strerror or e}")
+            logger.warning(f"Cannot list {folder_path}: {e}")
+            return
 
         if self.png_paths:
             self.stack.setCurrentIndex(0)
@@ -124,7 +140,9 @@ class FigureDisplayWidget(QWidget):
             self._update_folder_label()
             self.load_pickle_button.setEnabled(is_data_folder)
             self.switch_to_live_button.setEnabled(is_data_folder)
+            self.figure_selector.blockSignals(True)
             self.figure_selector.addItems([os.path.basename(f) for f in self.png_paths])
+            self.figure_selector.blockSignals(False)
             self.show_selected_image(0)
             self.live_plot.stop()
         elif is_data_folder:
