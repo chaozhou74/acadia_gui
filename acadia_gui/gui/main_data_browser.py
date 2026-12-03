@@ -8,8 +8,8 @@ from PyQt5.QtWidgets import (
     QApplication, QWidget, QMainWindow, QVBoxLayout, QSplitter, QSizePolicy,
     QTabWidget, QTabBar
 )
-from PyQt5.QtCore import Qt, QTimer, QPoint, QSize, QRect, QSettings
-from PyQt5.QtGui import QPainter, QColor
+from PyQt5.QtCore import Qt, QTimer, QPoint, QPointF, QSize, QRect, QSettings, QObject, QEvent, qVersion
+from PyQt5.QtGui import QPainter, QColor, QWindow, QMouseEvent
 
 from acadia_gui.gui.instrument_parameter_view import load_colors
 from acadia_gui.gui import (LogViewer, InstrumentParamsViewer, YamlViewer,
@@ -99,17 +99,106 @@ class RightPanelTabs(QTabWidget):
         self.log_tab.clear()
 
 
-def _forget_position_on_wayland(window):
-    """Keep a restored window size but not its position, on Wayland.
+def _anchor_to_screen(window):
+    """Make Qt assume `window` sits at the top-left corner of the screen it is on (Wayland only).
 
-    A Wayland client cannot place its windows, so a position restored from saved settings is
-    never applied, yet Qt keeps assuming the window is there. Menus and other popups are then
-    computed from that assumed position and fitted to the screen first; a position saved on a
-    wider desktop (e.g. another monitor layout) put every menu at the left edge of the screen.
-    Qt assumes the origin for a window it never moved, which is what popups need.
+    A Wayland client is never told where its windows are; the compositor only says which
+    screen a window is on. Qt keeps assuming a position (the origin, or one restored from saved
+    settings) and fits dropdown lists and menus onto the screen from that assumed position. When
+    the assumed position is not on the window's screen, e.g. the origin with two monitors whose
+    layout does not start at (0, 0), every list is shifted by the screen offset, off the screen.
+    The popup is placed relative to its window, so any assumed position on the right screen works.
     """
-    if QApplication.platformName().startswith("wayland"):
-        window.move(0, 0)
+    screen = window.screen()
+    if screen is not None:
+        window.move(screen.geometry().topLeft())
+
+
+def _popup_to_parent_screen(popup):
+    """Put a popup on the screen of the window it belongs to, before it is mapped.
+
+    A dropdown list's popup window is created the first time it opens and keeps that screen;
+    menus are re-assigned when they open, dropdown lists are not. After the browser is moved to
+    another monitor, Qt converts the list's position with the old screen's scale (GUI scale != 1),
+    so the list is placed far off and closes at once. The geometry is set again after the screen
+    change so that it is converted with the right screen.
+    """
+    parent = popup.parentWidget()
+    handle = popup.windowHandle()
+    target = parent.window().windowHandle().screen() if parent is not None and parent.window().windowHandle() else None
+    if handle is not None and target is not None and handle.screen() is not target:
+        geometry = handle.geometry()
+        handle.setScreen(target)
+        handle.setGeometry(geometry)
+
+
+class WaylandWindowAnchor(QObject):
+    """Application-wide: anchor every top-level window (browser, log window, dialogs) to its
+    screen when it is shown and again when the compositor moves it to another screen; keep
+    every popup on its window's screen."""
+
+    def eventFilter(self, obj, event):
+        if event.type() != QEvent.Show or not isinstance(obj, QWidget) or not obj.isWindow():
+            return False
+        if obj.windowType() == Qt.Popup:
+            _popup_to_parent_screen(obj)
+        elif obj.windowType() != Qt.ToolTip:
+            _anchor_to_screen(obj)
+            handle = obj.windowHandle()
+            if handle is not None and not handle.property("_acadia_anchored"):
+                handle.setProperty("_acadia_anchored", True)
+                handle.screenChanged.connect(lambda _screen, w=obj: _anchor_to_screen(w))
+        return False
+
+
+def install_wayland_window_anchor(app):
+    if QApplication.platformName().startswith("wayland") and not hasattr(app, "_acadia_window_anchor"):
+        app._acadia_window_anchor = WaylandWindowAnchor(app)
+        app.installEventFilter(app._acadia_window_anchor)
+
+
+class WaylandPopupPointerFix(QObject):
+    """Correct the screen position of pointer events on popups (dropdown lists, menus) on
+    Wayland with a GUI scale (QT_SCALE_FACTOR) != 1, in Qt < 6.4.
+
+    Qt bug QTBUG-105869 / QTBUG-94783 (fixed in Qt 6.4): Qt gets the pointer's position inside
+    a popup right but its screen position wrong (off by the popup's offset from its window
+    x (1 - 1/scale)), and the widgets in a popup locate the pointer from the screen position. A
+    dropdown then closes on the click that opened it, or a click picks the wrong item. Here each
+    such event is re-sent with the screen position = popup position + position inside it.
+    """
+    MOUSE = (QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick)
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.resending = False
+
+    def eventFilter(self, obj, event):
+        if (self.resending or event.type() not in self.MOUSE or not isinstance(obj, QWindow)
+                or obj.type() != Qt.Popup):
+            return False
+        screen_pos = QPointF(obj.position()) + event.localPos()
+        if (screen_pos - event.screenPos()).manhattanLength() < 0.5:
+            return False
+        fixed = QMouseEvent(event.type(), event.localPos(), event.windowPos(), screen_pos,
+                            event.button(), event.buttons(), event.modifiers())
+        fixed.setTimestamp(event.timestamp())
+        self.resending = True
+        try:
+            QApplication.sendEvent(obj, fixed)
+        finally:
+            self.resending = False
+        return True
+
+
+def install_wayland_popup_pointer_fix(app):
+    """Only where the Qt bug exists: Wayland, GUI scale != 1, Qt older than 6.4."""
+    scale = get_qt_scaling()
+    qt = tuple(int(part) for part in qVersion().split(".")[:2])
+    if (QApplication.platformName().startswith("wayland") and abs(scale - 1.0) > 1e-6 and qt < (6, 4)
+            and not hasattr(app, "_acadia_popup_pointer_fix")):
+        app._acadia_popup_pointer_fix = WaylandPopupPointerFix(app)
+        app.installEventFilter(app._acadia_popup_pointer_fix)
 
 
 class DataBrowser(QMainWindow):
@@ -127,6 +216,8 @@ class DataBrowser(QMainWindow):
 
         super().__init__()
         install_excepthook()     # an error in one handler must not abort the whole browser
+        install_wayland_window_anchor(QApplication.instance())
+        install_wayland_popup_pointer_fix(QApplication.instance())
         self.setWindowTitle("Data Browser")
         self.resize(1600, 1000)
 
@@ -141,6 +232,13 @@ class DataBrowser(QMainWindow):
         self.setMenuBar(self.menu_bar)
         self.menu_bar.instrument_tracker_requested.connect(self.open_instrument_tracker)
         self.instrument_tracker = None
+        # Memory from the previous folder is collected 3 s after the last folder opened, not
+        # inside the open itself (a full gc.collect() is ~25 ms per click, more with a larger heap)
+        # and only once when folders are opened in quick succession (arrow-key skimming).
+        self._gc_timer = QTimer(self)
+        self._gc_timer.setSingleShot(True)
+        self._gc_timer.setInterval(3000)
+        self._gc_timer.timeout.connect(force_garbage_collect)
         self.theme_name = None
 
         # --- Main GUI components ---
@@ -250,7 +348,7 @@ class DataBrowser(QMainWindow):
         self.right_tabs.clear()
 
         if is_datafolder(folder_path):
-            force_garbage_collect()
+            self._gc_timer.start()
             self.center_view.load_images(folder_path)
             self.right_tabs.update_content(folder_path)
         else:
@@ -384,8 +482,9 @@ class DataBrowser(QMainWindow):
         # maximized; the compositor controls placement on Wayland)
         if not want_maximized:
             self._ensure_on_screen()
-        for window in (self, self.log_window):
-            _forget_position_on_wayland(window)
+        if QApplication.platformName().startswith("wayland"):
+            for window in (self, self.log_window):
+                _anchor_to_screen(window)   # drop a restored position; re-anchored when shown
 
     def save_ui_settings(self):
         s = QSettings("acadia", "DataBrowser")
@@ -408,6 +507,7 @@ class DataBrowser(QMainWindow):
         """Stop the timers and the folder-monitor thread (safe to call more than once). Child
         widgets get no closeEvent, so this is what stops them when the window closes."""
         self.folder_tree._pause_monitoring()      # keeps the auto-jump setting as it is
+        self._gc_timer.stop()
         self.center_view.live.live_plot.timer.stop()
         self.right_tabs.log_tab.timer.stop()
 

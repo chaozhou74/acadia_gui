@@ -1062,10 +1062,49 @@ sys.exit(server(port=int(sys.argv[1]), addresses=[]))
 '''
 
 
-def _free_port():
-    with socket.socket() as so:
-        so.bind(("127.0.0.1", 0))
-        return so.getsockname()[1]
+def _free_port_pair():
+    """A port for the private instrument server whose next port is free too: the server takes
+    requests on `port` (localhost) and broadcasts on `port + 1` (all addresses)."""
+    for _ in range(100):
+        with socket.socket() as requests:
+            requests.bind(("127.0.0.1", 0))
+            port = requests.getsockname()[1]
+            if port >= 65535:
+                continue
+            with socket.socket() as broadcasts:
+                try:
+                    broadcasts.bind(("0.0.0.0", port + 1))
+                except OSError:
+                    continue
+        return port
+    raise RuntimeError("no free pair of adjacent ports found")
+
+
+def _start_instrument_server(folder, dummies, attempts=3):
+    """Start the private server and connect a client station to it. A server that exits (e.g. a
+    port taken between choosing it and binding it) is reported at once and retried on a new port
+    pair. Returns (server process, station or None, why it failed)."""
+    from instrumentserver.client import ClientStation
+    log_path = os.path.join(folder, "server.log")
+    why = ""
+    for _ in range(attempts):
+        port = _free_port_pair()
+        server = subprocess.Popen([sys.executable, os.path.join(folder, "smoke_server.py"), str(port)],
+                                  stdout=open(log_path, "w"), stderr=subprocess.STDOUT)
+        deadline = time.time() + 60
+        while time.time() < deadline and server.poll() is None:
+            try:
+                return server, ClientStation(host="localhost", port=port, timeout=5, init_instruments=dummies), ""
+            except Exception as exc:
+                why = f"no connection: {exc}"
+                time.sleep(0.5)
+        if server.poll() is None:
+            server.kill()
+            server.wait()
+        else:
+            with open(log_path) as f:
+                why = f"server exited ({server.returncode}) on ports {port}/{port + 1}: " + f.read()[-300:]
+    return server, None, why
 
 
 def section_instruments(s):
@@ -1091,24 +1130,14 @@ def section_instruments(s):
     for run, params in ((a, good), (other, good), (b, {"slow_dummy": {"limited": 5.0}})):
         with open(os.path.join(run, "inst_params.json"), "w") as f:     # in the copies only
             json.dump(params, f)
-    port = _free_port()
-    server = subprocess.Popen([sys.executable, os.path.join(folder, "smoke_server.py"), str(port)],
-                              stdout=open(os.path.join(folder, "server.log"), "w"),
-                              stderr=subprocess.STDOUT)
-    station = None
+    dummies = {"slow_dummy": {"instrument_class": "smoke_dummies.SlowSetDummy", "set_wait": 1.0},
+               "fast_dummy": {"instrument_class":
+                              "instrumentserver.testing.dummy_instruments.generic.DummyInstrumentTimeout"},
+               "faulty_dummy": {"instrument_class": "smoke_dummies.FaultyDummy"},
+               "hanging_dummy": {"instrument_class": "smoke_dummies.HangingDummy", "set_wait": 10.0}}
+    server, station, why = _start_instrument_server(folder, dummies)
     try:
-        dummies = {"slow_dummy": {"instrument_class": "smoke_dummies.SlowSetDummy", "set_wait": 1.0},
-                   "fast_dummy": {"instrument_class":
-                                  "instrumentserver.testing.dummy_instruments.generic.DummyInstrumentTimeout"},
-                   "faulty_dummy": {"instrument_class": "smoke_dummies.FaultyDummy"},
-                   "hanging_dummy": {"instrument_class": "smoke_dummies.HangingDummy", "set_wait": 10.0}}
-        for _ in range(60):
-            try:
-                station = ClientStation(host="localhost", port=port, timeout=5, init_instruments=dummies)
-                break
-            except Exception:
-                time.sleep(0.5)
-        if not s.check("private test server with dummy instruments", station is not None):
+        if not s.check("private test server with dummy instruments", station is not None, why):
             return
         win = s.browser(station=station)
         win.log_window.setVisible(True)

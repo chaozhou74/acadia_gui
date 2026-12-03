@@ -436,6 +436,23 @@ class IterationWindowBar(QProgressBar):
         painter.end()
 
 
+class _FieldTabOrder(QtCore.QObject):
+    """Tab / Shift+Tab cycle through `fields` (line edits inside a menu), selecting the text."""
+
+    def __init__(self, fields, parent):
+        super().__init__(parent)
+        self.fields = list(fields)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QtCore.QEvent.KeyPress and event.key() in (Qt.Key_Tab, Qt.Key_Backtab):
+            step = -1 if event.key() == Qt.Key_Backtab or event.modifiers() & Qt.ShiftModifier else 1
+            nxt = self.fields[(self.fields.index(obj) + step) % len(self.fields)]
+            nxt.setFocus(Qt.TabFocusReason)
+            nxt.selectAll()
+            return True
+        return False
+
+
 class LivePlotWidget(QWidget):
     # step of opening a data folder: "loading", "processing", "plotting"
     open_step = pyqtSignal(str)
@@ -882,8 +899,8 @@ class LivePlotWidget(QWidget):
         current_mtime = self.get_latest_update_time()
         if not force and current_mtime <= self.last_mtime:
             return
-
-        self.last_mtime = current_mtime
+        # last_mtime is advanced only where the data is read (below), so a plot-only update does
+        # not mark newly written data as seen. A failed read is not retried until new data arrives.
 
         # A pinned window that already sits entirely inside processed data cannot change
         # when new data arrives, and reprocessing is synchronous on the GUI thread. Skip
@@ -893,6 +910,7 @@ class LivePlotWidget(QWidget):
             if (win is not None and win == self._last_window
                     and self._last_available >= win[1] + 1):
                 logger.debug("iteration window pinned inside processed data; skipping reprocess")
+                self.last_mtime = current_mtime
                 return
 
         if reprocess_data:
@@ -905,6 +923,7 @@ class LivePlotWidget(QWidget):
                     self.last_mtime, self._fresh_load_mtime = self._fresh_load_mtime, None
                 else:
                     # reload the runtime with its data
+                    self.last_mtime = current_mtime
                     try:
                         self._load_runtime()
                     except Exception as e:
@@ -1790,9 +1809,13 @@ class LivePlotWidget(QWidget):
             """
 
             try:
+                # No profile, no prompts and no terminal input: started from a Jupyter cell the
+                # inherited stdin is a pseudo-terminal that PowerShell can wait on forever.
+                # -STA: the Windows clipboard needs a single-threaded apartment.
                 subprocess.run(
-                    ['powershell.exe', '-ExecutionPolicy', 'Bypass', '-Command', powershell_script],
-                    check=True
+                    ['powershell.exe', '-NoProfile', '-NonInteractive', '-STA',
+                     '-ExecutionPolicy', 'Bypass', '-Command', powershell_script],
+                    stdin=subprocess.DEVNULL, timeout=15, check=True
                 )
                 logger.info(f"Snapshot {self.data_path}/{self.current_plot_name} copied to clipboard!")
             except Exception as e:
@@ -1873,8 +1896,21 @@ class LivePlotWidget(QWidget):
         ok_action.triggered.connect(accept)
 
         # --- Connect Enter key (returnPressed) ---
-        for lineedit in (dpi_input, width_input, height_input, scale_input, font_input):
+        fields = (dpi_input, width_input, height_input, scale_input, font_input)
+        for lineedit in fields:
             lineedit.returnPressed.connect(accept)
+
+        # --- Tab / Shift+Tab move between the fields ---
+        # A menu takes Tab for its own item navigation, so Tab used to leave the fields and the
+        # next Enter closed the menu without the typed values. Handle it on the fields first.
+        tab_keys = _FieldTabOrder(fields, menu)
+        for lineedit in fields:
+            lineedit.installEventFilter(tab_keys)
+        # start with the keyboard in the first field
+        def focus_first_field():
+            dpi_input.setFocus(Qt.TabFocusReason)
+            dpi_input.selectAll()
+        menu.aboutToShow.connect(lambda: QTimer.singleShot(0, focus_first_field))
 
         # # --- Make menu release the button when it closes ---
         def reset_button():
