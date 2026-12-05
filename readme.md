@@ -143,6 +143,10 @@ per clone:
 ```
 git config core.hooksPath .githooks
 ```
+The SeeQuence view needs acadia_qmsmt `QMSMT_REQUIRED` or later (`gui/center_view.py`, now 1.1.0),
+read from `acadia_qmsmt.__version__`. With an older qmsmt, or one without a version, the SeeQuence
+button is greyed out and its hover names the needed and the installed version. Raise
+`QMSMT_REQUIRED` when the sequence panel starts to use something new from qmsmt.
 
 ---
 

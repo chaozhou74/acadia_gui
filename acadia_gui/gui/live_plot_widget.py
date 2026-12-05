@@ -37,6 +37,8 @@ from acadia_gui.gui.iter_window import ITER_WINDOWABLE_ATTR, windowed_reshape
 UPDATE_INDICATOR_FILE = "metadata.txt" # file whose last modified time indicates the last data update
 CREATE_INDICATOR_FILE = "run.py" # file whose creation time indicates the experiment time
 STOP_INDICATOR_FILE = ".stop"
+POLL_STRETCHED_BG = {"light": "#fff6cc", "dark": "#4a4220"}   # poll box while the wait is stretched
+POLL_TIP = "Polling interval (in seconds)"
 
 TOTAL_ITER_ATTRIBUTE = "iterations" # runtime class attribute that defines the total number of iterations
 ITER_WINDOW_KWARG = "iter_window" # data-processor kwarg used to restrict processing to a range of iterations
@@ -547,8 +549,12 @@ class LivePlotWidget(QWidget):
         # --- Polling interval input ---
         self.interval_input = QLineEdit(str(poll_interval_sec))
         self.interval_input.setFixedWidth(40)
-        self.interval_input.setToolTip("Polling interval (in seconds)")
+        self.interval_input.setToolTip(POLL_TIP)
         self.interval_input.editingFinished.connect(self.update_poll_interval)
+        # adaptive polling: the wait before the next poll is at least as long as the last update
+        # took, so a slow update of a big run cannot keep the window busy; the box turns light
+        # yellow while that stretches the wait (see _show_poll_wait)
+        self._last_update_s = None
 
         self._pause_icon = get_icon("pause_plot.svg")
         self._resume_icon = get_icon("resume_plot.svg")
@@ -763,11 +769,36 @@ class LivePlotWidget(QWidget):
         self.timer.start(self.poll_interval_ms)
 
     def _poll(self):
+        started = time.monotonic()
         try:
             self.update_plot()
         finally:
+            self._last_update_s = time.monotonic() - started
             if self.ready:
-                self.timer.start(self.poll_interval_ms)
+                self.timer.start(self._next_poll_ms())
+            self._show_poll_wait()
+
+    def _next_poll_ms(self):
+        """The wait before the next poll: the poll interval, or the time the last update took if
+        that is longer."""
+        if self._last_update_s is None:
+            return self.poll_interval_ms
+        return max(self.poll_interval_ms, int(1000 * self._last_update_s))
+
+    def _show_poll_wait(self):
+        """The poll box turns light yellow while the last update outlasted the interval (the
+        wait is stretched to that update's time); its hover says by how much."""
+        tip, wait_ms = POLL_TIP, self._next_poll_ms()
+        if wait_ms > self.poll_interval_ms:
+            dark = self.palette().window().color().lightness() < 128     # the theme, not the box
+            self.interval_input.setStyleSheet(
+                f"QLineEdit {{ background-color: {POLL_STRETCHED_BG['dark' if dark else 'light']}; }}")
+            tip += (f"\nThe last update took {self._last_update_s:.2f} s, longer than the interval, "
+                    f"so the next poll waits {wait_ms / 1000:.2f} s: a slow update "
+                    f"leaves the window as much time to respond.")
+        else:
+            self.interval_input.setStyleSheet("")
+        self.interval_input.setToolTip(tip)
 
     def stop(self):
         self.timer.stop()

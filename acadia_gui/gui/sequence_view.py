@@ -17,6 +17,10 @@ a box to zoom, scroll to zoom about the cursor, shift-drag to pan, double-click 
 ``r`` to reset — so there is no matplotlib toolbar. Two scrollbars, enabled while zoomed in,
 walk the time axis and the lane stack at a fixed zoom and show where the window sits.
 """
+import json
+import math
+import os
+
 from PyQt5.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, QTimer
 from PyQt5.QtGui import QColor, QPainter, QPen
 from PyQt5.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QGridLayout, QGroupBox,
@@ -33,6 +37,16 @@ from acadia_qmsmt.sequence_viz.plotting import DARK_THEME, LIGHT_THEME, fit_layo
 # The lane bar counts in thousandths of a lane: QScrollBar is int-only, and this pans
 # continuously (the time bar counts in whole ns for the same reason).
 LANE_STEPS = 1000
+
+
+def _saved_fields(folder):
+    """Field names of the run's runtime, from its kwargs.json (every field, defaults included)."""
+    try:
+        with open(os.path.join(folder, "kwargs.json")) as f:
+            fields = json.load(f)
+    except (OSError, ValueError):
+        return set()
+    return set(fields) if isinstance(fields, dict) else set()
 
 
 def _combo(items):
@@ -77,15 +91,9 @@ MAX_DRAWN_BLOCKS = 1000
 # what each source of a drawn loop count / test outcome means (control_flow_summary)
 _FLOW_SOURCES = {
     "pinned": ("set", "You set this."),
-    "compiled": ("compiled", "The loop's own count, from the program."),
-    "cache": ("from cache", "Worked out from this step's register values."),
-    "follows": ("paired", "Not known here, so it is drawn the same way as an earlier test of the\n"
-                          "same register, or opposite to its paired test: on the hardware only one\n"
-                          "of such a pair runs."),
-    "assumed": ("guessed", "Depends on a measurement, so it is not known here; the plot picked a default."),
-    "stream": ("streamed", "A streamed gate train: one pass holds the whole train, so it cannot be set here."),
-    "unsupported": ("not modelled", "speculation=False: the body is placed out of line and its timing is\n"
-                                    "not modelled, so it is drawn but cannot be set."),
+    "data": ("run", "Worked out by running the program with this step's values."),
+    "assumed": ("guessed", "Depends on a measurement, which is not known here: it is drawn as if the\n"
+                           "measured bits were 0. Set it to see the other way."),
 }
 FLOW_NOT_DRAWN_COLOR = "#8a8a8a"   # rows of loops / tests inside a branch that is not drawn
 # a row names its construct by tag and kind; the condition and why a value is drawn are in
@@ -256,6 +264,16 @@ class SequenceWidget(QWidget):
         self.saved_qmsmt.setToolTip(
             "Import against the acadia_qmsmt.py saved in the folder (falls back "
             "to the installed package if that fails)")
+        # shown only for runtimes with a shots_per_load field (read from the run's kwargs.json)
+        self.one_shot_per_setting = QCheckBox("one shot per loaded setting")
+        self.one_shot_per_setting.setChecked(True)
+        self.one_shot_per_setting.setToolTip(
+            "This runtime repeats each loaded setting shots_per_load times, one point per shot,\n"
+            "so the viewer's 4096-point limit can end before the later settings.\n"
+            "Ticked: the viewer traces its own copy with shots_per_load = 1 (one point per\n"
+            "setting). The data folder and the experiment are unchanged.\n"
+            "Unticked: every shot is its own point, as the board ran it.")
+        self.one_shot_per_setting.setVisible(False)
         self.reload_button = QPushButton("Reload")
 
         # ---- draw controls (a change only re-renders); each option is tooltip'd ----
@@ -328,6 +346,7 @@ class SequenceWidget(QWidget):
         # the view drives a bar (on_viewport / on_lanes) and the bar drives the view
         # (valueChanged): these stop each echoing the other back
         self._syncing_scroll = self._syncing_lanes = False
+        self._scroll_unit = 1.0                  # ns per time-bar step, see _sync_scroll
 
         # ---- status: errors / placeholder only, hidden when empty ----
         self.status = QLabel("Select a data folder to see its pulse sequence.")
@@ -348,6 +367,7 @@ class SequenceWidget(QWidget):
 
         trace_box = QVBoxLayout()
         trace_box.addWidget(self.saved_qmsmt)
+        trace_box.addWidget(self.one_shot_per_setting)
         trace_box.addWidget(self.reload_button)
         trace_group = QGroupBox("Tracer")
         trace_group.setLayout(trace_box)
@@ -459,8 +479,13 @@ class SequenceWidget(QWidget):
 
     def _connect(self):
         self.reload_button.clicked.connect(self.reload)
+        self.one_shot_per_setting.toggled.connect(lambda _on: self.reload())
         self.reset_button.clicked.connect(self._reset)
         self.jump.currentIndexChanged.connect(self._jump_to_block)
+        self._pending_step = None
+        self._step_timer = QTimer(self)          # coalesces slider steps, see _select_step
+        self._step_timer.setSingleShot(True)
+        self._step_timer.timeout.connect(self._apply_step)
         self.step.valueChanged.connect(self._select_step)
         self.step.valueChanged.connect(self.step_scroll.setValue)
         self.step_scroll.valueChanged.connect(self.step.setValue)
@@ -485,6 +510,7 @@ class SequenceWidget(QWidget):
         """Trace ``folder`` and display it. Never raises."""
         self.folder = str(folder) if folder else None
         if not self.folder or not is_data_folder(self.folder):
+            self.one_shot_per_setting.setVisible(False)
             self.clear("Not a deployed data folder "
                        "(needs kwargs.json and runtime.py).")
             return
@@ -495,12 +521,15 @@ class SequenceWidget(QWidget):
             return
         self._set_status(f"Tracing {self.folder} …")
         self.status.repaint()
+        batched = "shots_per_load" in _saved_fields(self.folder)
+        self.one_shot_per_setting.setVisible(batched)
+        one_shot = batched and self.one_shot_per_setting.isChecked()
         try:
             self.trace = trace_folder(
                 self.folder,
                 point=0,
-                resolve_indeterminate=0,   # per-register overrides replace the blanket
-                use_saved_qmsmt=self.saved_qmsmt.isChecked())
+                use_saved_qmsmt=self.saved_qmsmt.isChecked(),
+                overrides={"shots_per_load": 1} if one_shot else None)
         except Exception as exc:
             self.clear(f"Could not trace this folder: {type(exc).__name__}: {exc}")
             return
@@ -515,7 +544,16 @@ class SequenceWidget(QWidget):
         self._build_control_flow()
         self._populate_blocks()
         self._redraw()
-        self._set_status("")     # summary dropped; just clear the tracing message
+        notes = []
+        if self.saved_qmsmt.isChecked() and getattr(self.trace, "used_saved_qmsmt", None) is False:
+            notes.append("Drawn with the INSTALLED acadia_qmsmt: the copy saved in this run could "
+                         f"not be used ({getattr(self.trace, 'saved_qmsmt_error', None) or 'unknown reason'}).")
+        if self.trace.truncated_points:
+            hint = (" Tick 'one shot per loaded setting' to see every setting."
+                    if batched and not one_shot else "")
+            notes.append(f"Showing the first {self.trace.n_points} points: the viewer "
+                         f"stops recording points there.{hint}")
+        self._set_status(" ".join(notes))     # empty clears the tracing message
 
     def clear(self, message=""):
         self.trace = None
@@ -564,8 +602,16 @@ class SequenceWidget(QWidget):
         return super().eventFilter(obj, event)
 
     def _select_step(self, index):
-        """Switch sweep step in place -- every step came from the one dry run."""
-        if self.trace is None or self.view is None:
+        """Switch sweep step in place -- every step came from the one dry run. Applied once
+        the events already waiting are handled, so dragging the slider (one value per pixel)
+        lays out and draws only the newest step instead of every one it passed."""
+        self._pending_step = index
+        if not self._step_timer.isActive():
+            self._step_timer.start(0)
+
+    def _apply_step(self):
+        index = self._pending_step
+        if self.trace is None or self.view is None or index is None:
             return
         if not 0 <= index < self.trace.n_points:
             return
@@ -590,7 +636,7 @@ class SequenceWidget(QWidget):
             tip = _register_tip(entry)
             # the row header shows the runtime's own variable name for this register
             # (e.g. "rounds_reg"), not the internal "REG0" id -- see entry["alias"]
-            # and sequence_viz.tracing._variable_name_spy
+            # and sequence_viz.tracing._register_spy
             name_label = QLabel(entry["alias"])  # a QLabel so its text is hoverable
             name_label.setToolTip(tip)
             if entry["settable"]:
@@ -648,7 +694,8 @@ class SequenceWidget(QWidget):
         """Set ``pins[key]`` (clear it for ``value`` None) and lay out again (no re-trace).
 
         If the layout would draw more than ``limit`` blocks (default: MAX_DRAWN_BLOCKS, or what
-        is drawn now if that is more), the previous pin is put back. Nothing is redrawn here.
+        is drawn now if that is more), the previous pin is put back. Clearing a pin is always
+        applied: auto is the program's own behaviour. Nothing is redrawn here.
 
         :return: True if the new pin was kept.
         """
@@ -660,7 +707,7 @@ class SequenceWidget(QWidget):
             else:
                 pins[key] = pin
             self.trace.relayout()
-            if len(self.trace.placements) <= limit:
+            if pin is None or (len(self.trace.placements) <= limit and not self.trace.capped):
                 return kept
         return False
 
@@ -786,9 +833,6 @@ class SequenceWidget(QWidget):
         if self._apply_pin(pins, key, value if value > auto else None, limit):
             self._after_pin()
             return
-        if value <= auto:                  # back to auto would draw too much
-            self._refuse_pin(self._flow_rows[key][1], pins.get(key, auto))
-            return
         # the previous count fits: bisect up from it for the largest that does
         fits, too_many = pins.get(key, auto), value
         while too_many - fits > 1:
@@ -814,10 +858,11 @@ class SequenceWidget(QWidget):
         else:
             self._refuse_pin(self._flow_rows[key][1], 0 if previous is None else 1 if previous else 2)
 
-    def _on_flow_tab(self, key, event):
+    def _on_flow_tab(self, key, event, outer=()):
         """A click on a control-flow tab above the plot: a menu at the tab to change that loop
-        or test. It edits the construct's Control flow row, so the limits and the A button
-        are the row's own."""
+        or test. "All passes" edits the construct's Control flow row, so the limits and the A
+        button are the row's own. For a construct inside a loop, "This pass only" pins just the
+        execution whose box was clicked (``outer``: the passes of the loops around it)."""
         row = self._flow_rows.get(key)
         if row is None:
             return
@@ -826,19 +871,17 @@ class SequenceWidget(QWidget):
         menu = QMenu(self)
         title = menu.addAction(f"{entry['tag']}  {entry['label']}" if entry else name_label.text().strip())
         title.setEnabled(False)
+        one_pass = bool(outer) and self._runs_more_than_once(key)     # inside a loop
+        if one_pass and not isinstance(field, QLabel):
+            menu.addAction("All passes").setEnabled(False)
         if isinstance(field, QComboBox):
-            for index in range(field.count()):
-                action = menu.addAction(field.itemText(index))
-                action.setCheckable(True)
-                action.setChecked(index == field.currentIndex())
-                action.triggered.connect(lambda _checked, i=index: field.setCurrentIndex(i))
+            self._add_choices(menu, [field.itemText(i) for i in range(field.count())],
+                              field.currentIndex(), field.setCurrentIndex)
         elif isinstance(field, QSpinBox):
             spin = QSpinBox()
             spin.setRange(field.minimum(), field.maximum())
             spin.setSpecialValueText(field.specialValueText())
             spin.setValue(field.value())
-            spin.setKeyboardTracking(False)
-            spin.setMinimumWidth(field.sizeHint().width())
 
             def apply(value):
                 field.setValue(value)
@@ -846,19 +889,75 @@ class SequenceWidget(QWidget):
                 spin.setValue(field.value())     # the row may have lowered it to what fits
                 spin.setSpecialValueText(field.specialValueText())
                 spin.blockSignals(False)
-            spin.valueChanged.connect(apply)
-            holder = QWidgetAction(menu)
-            holder.setDefaultWidget(spin)
-            menu.addAction(holder)
-            menu.addAction("auto").triggered.connect(lambda: field.setValue(field.minimum()))
+            self._add_spin(menu, spin, apply, field.minimum())
         else:
             menu.addAction(f"{field.text()} (cannot be set)").setEnabled(False)
+        if one_pass and not isinstance(field, QLabel):
+            self._add_one_pass_section(menu, (*key, tuple(outer)), isinstance(field, QComboBox),
+                                       field.minimum() if isinstance(field, QSpinBox) else None)
         gui = getattr(event, "guiEvent", None)
         at = (gui.pos() if gui is not None and hasattr(gui, "pos")
               else QPoint(int(event.x / self.canvas.devicePixelRatioF()),
                           int(self.canvas.height() - event.y / self.canvas.devicePixelRatioF())))
         menu.popup(self.canvas.mapToGlobal(at))
         self._flow_menu = menu                    # kept until the next one (and for tests)
+
+    def _runs_more_than_once(self, key):
+        """True if the construct ``key`` is entered more than once (it sits inside a loop)."""
+        return len(self.trace.executions.get(tuple(key), ())) > 1
+
+    @staticmethod
+    def _add_choices(menu, texts, current, pick):
+        """Checkable menu entries, ``current`` checked; ``pick(index)`` on a click."""
+        for index, text in enumerate(texts):
+            action = menu.addAction(text)
+            action.setCheckable(True)
+            action.setChecked(index == current)
+            action.triggered.connect(lambda _checked, i=index: pick(i))
+
+    @staticmethod
+    def _add_spin(menu, spin, apply, auto):
+        """A spin box in the menu plus an "auto" entry that sets it to ``auto``."""
+        spin.setKeyboardTracking(False)
+        spin.setMinimumWidth(spin.sizeHint().width())
+        spin.valueChanged.connect(apply)
+        holder = QWidgetAction(menu)
+        holder.setDefaultWidget(spin)
+        menu.addAction(holder)
+        menu.addAction("auto").triggered.connect(lambda: spin.setValue(auto))
+
+    def _add_one_pass_section(self, menu, pass_key, is_test, auto):
+        """The menu's "This pass only" part: pin ``pass_key`` = (first block, depth, outer)."""
+        menu.addSeparator()
+        menu.addAction("This pass only (the box you clicked)").setEnabled(False)
+        if is_test:
+            pinned = self.trace.path_choices.get(pass_key)
+            current = 0 if pinned is None else 1 if pinned else 2
+            self._add_choices(menu, ("auto", "runs", "skipped"), current, lambda i: self._set_one_pass(
+                self.trace.path_choices, pass_key, None if i == 0 else i == 1))
+            return
+        spin = QSpinBox()
+        spin.setRange(auto, MAX_PASSES)
+        spin.setSpecialValueText("auto")
+        spin.setValue(int(self.trace.loop_counts.get(pass_key, auto)))
+
+        def apply(value):
+            if not self._set_one_pass(self.trace.loop_counts, pass_key, value if value > auto else None):
+                spin.blockSignals(True)
+                spin.setValue(int(self.trace.loop_counts.get(pass_key, auto)))
+                spin.blockSignals(False)
+        self._add_spin(menu, spin, apply, auto)
+        self._flow_menu_pass_spin = spin          # for tests
+
+    def _set_one_pass(self, pins, pass_key, value):
+        """Pin (or clear, value None) one execution of a loop or test and redraw."""
+        if self.trace is None:
+            return False
+        if self._apply_pin(pins, pass_key, value):
+            self._after_pin()
+            return True
+        self._set_status(f"Not applied: it would draw more than {MAX_DRAWN_BLOCKS} blocks.")
+        return False
 
     def _redraw(self):
         if self.trace is None:
@@ -906,12 +1005,14 @@ class SequenceWidget(QWidget):
         full_lo, full_hi = self.view.full_xlim
         lo, hi = xlim_ns
         span = max(hi - lo, 1e-9)
+        # Qt's bar holds 32-bit integers: count in ns up to 1 s, in coarser units beyond
+        self._scroll_unit = unit = max(1.0, math.ceil((full_hi - full_lo) / 1e9))
         self._syncing_scroll = True
         try:
-            self.time_scroll.setRange(int(full_lo), max(int(full_hi - span), int(full_lo)))
-            self.time_scroll.setPageStep(max(int(span), 1))
-            self.time_scroll.setSingleStep(max(int(span / 10), 1))
-            self.time_scroll.setValue(int(lo))
+            self.time_scroll.setRange(int(full_lo / unit), max(int((full_hi - span) / unit), int(full_lo / unit)))
+            self.time_scroll.setPageStep(max(int(span / unit), 1))
+            self.time_scroll.setSingleStep(max(int(span / unit / 10), 1))
+            self.time_scroll.setValue(int(lo / unit))
             self.time_scroll.setEnabled(span < full_hi - full_lo - 1e-6)
         finally:
             self._syncing_scroll = False
@@ -921,7 +1022,8 @@ class SequenceWidget(QWidget):
         if self.view is None or self._syncing_scroll:
             return
         lo, hi = self.view.xlim_ns
-        self.view.set_window(float(value), float(value) + (hi - lo), throttle=True)
+        start = float(value) * self._scroll_unit
+        self.view.set_window(start, start + (hi - lo), throttle=True)
 
     def _sync_lanes(self, ylim):
         """Mirror the view's lane range onto its bar (SequenceView's on_lanes). Qt counts a

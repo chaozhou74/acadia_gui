@@ -50,12 +50,19 @@ def _open_external(target, is_file):
 
 
 def _repo_url():
-    """The checkout's GitHub page (from its origin remote), or None."""
+    """The checkout's GitHub page (from its origin remote), else the project page recorded in the
+    installed package's metadata (a pip-installed copy has no checkout), or None."""
     try:
         url = subprocess.check_output(["git", "-C", str(REPO_ROOT), "config", "--get", "remote.origin.url"],
                                       text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
     except Exception:
-        return None
+        url = ""
+    if not url:
+        try:
+            from importlib.metadata import metadata
+            url = metadata("acadia_gui").get("Home-page") or ""
+        except Exception:
+            return None
     if url.startswith("git@"):                                    # git@host:owner/repo.git
         url = "https://" + url[len("git@"):].replace(":", "/", 1)
     url = url[:-len(".git")] if url.endswith(".git") else url

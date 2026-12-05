@@ -18,20 +18,40 @@ from PyQt5.QtWidgets import (QHBoxLayout, QLabel, QPushButton, QSizePolicy,
 
 from .plot_view import FigureDisplayWidget
 
-# Compatibility layer: the SeeQuence view needs acadia_qmsmt.sequence_viz, added in qmsmt
-# 1.0. Against an older installed qmsmt the module is absent, so importing SequenceWidget
-# (which imports it at module load) would break the whole browser. Probe for it first and
-# only pull the widget in when present; otherwise CenterView greys the toggle out with a
-# hover explaining why.
-try:
-    import acadia_qmsmt.sequence_viz  # noqa: F401  (presence probe)
-    from .sequence_view import SequenceWidget
-    SEQUENCE_AVAILABLE = True
-except ImportError:
-    SequenceWidget = None
-    SEQUENCE_AVAILABLE = False
+# Compatibility layer: the SeeQuence view needs the acadia_qmsmt.sequence_viz of qmsmt
+# QMSMT_REQUIRED or later. The installed qmsmt reports its version in acadia_qmsmt.__version__
+# (acadia_qmsmt/_version.py, bumped on every commit; versions before 1.1.0 have none). With an
+# older or unversioned qmsmt the sequence panel is not imported at all, and CenterView greys the
+# toggle out with a hover saying which version is needed and which is installed.
+QMSMT_REQUIRED = (1, 1, 0)
 
-SEQUENCE_UNAVAILABLE_TIP = "Requires qmsmt version ≥ 1.0"
+
+def _sequence_unavailable():
+    """Why the SeeQuence view cannot be used with the installed qmsmt, or None."""
+    needed = ".".join(map(str, QMSMT_REQUIRED))
+    try:
+        import acadia_qmsmt
+    except ImportError:
+        return f"SeeQuence needs acadia_qmsmt {needed} or later; acadia_qmsmt is not installed"
+    try:
+        installed = tuple(int(part) for part in acadia_qmsmt.__version__.split("."))
+    except (AttributeError, ValueError):
+        installed = None
+    if installed is None or installed < QMSMT_REQUIRED:
+        have = ".".join(map(str, installed)) if installed else "a version older than 1.1.0"
+        return (f"SeeQuence needs acadia_qmsmt {needed} or later; installed: {have} "
+                f"({list(acadia_qmsmt.__path__)[0]})")
+    return None
+
+
+SEQUENCE_UNAVAILABLE_TIP = _sequence_unavailable()
+SequenceWidget = None
+if SEQUENCE_UNAVAILABLE_TIP is None:
+    try:
+        from .sequence_view import SequenceWidget
+    except ImportError as exc:
+        SEQUENCE_UNAVAILABLE_TIP = f"SeeQuence cannot load: {exc}"
+SEQUENCE_AVAILABLE = SequenceWidget is not None
 
 LIVE, SEQUENCE = 0, 1
 

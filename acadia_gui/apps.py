@@ -14,7 +14,7 @@ from acadia_gui.utils import (
 )
 from acadia_gui.icons import get_icon
 
-logger = logging.getLogger("__name__")
+logger = logging.getLogger(__name__)
 def launch_acadia_gui(root_path:str = None, instrument_station=None, dark_mode=False):
     """
     start the main acadia data browser gui

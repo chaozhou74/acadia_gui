@@ -232,6 +232,76 @@ class Fixture:
             self.seq_folders.append(folder)
         return None
 
+    def make_batched_folder(self, settings=3, shots_per_load=4):
+        """A folder of a runtime with a shots_per_load field: each setting (a test arm playing
+        a pulse of its own length) repeated as shots_per_load runs. Returns (folder, error)."""
+        source = BATCHED_RUNTIME_SOURCE
+        folder = os.path.join(self.seq, "batched_shots", "260101_120000")
+        try:
+            import importlib.util
+            import acadia_qmsmt
+            import acadia_qmsmt.qmsmt as qmsmt_module
+            from acadia_qmsmt.utils import load_yaml
+            os.makedirs(folder)
+            with open(os.path.join(folder, "runtime.py"), "w") as f:
+                f.write(source)
+            spec = importlib.util.spec_from_file_location("batched_runtime_fixture",
+                                                          os.path.join(folder, "runtime.py"))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            config = load_yaml(os.path.join(os.path.dirname(acadia_qmsmt.__file__), "sequence_viz",
+                                            "validation", "validation_board_config.yaml"))
+            runtime = module.BatchedShots(stimulus=config["stimulus0"], settings=settings,
+                                          shots_per_load=shots_per_load)
+            runtime.local_directory = folder
+            runtime.remote_directory = "/tmp/not_deployed"
+            shutil.copy(qmsmt_module.__file__, os.path.join(folder, "acadia_qmsmt.py"))
+            runtime._dump_fields()
+            with open(os.path.join(folder, DATAFOLDER_FILE), "w") as f:
+                f.write("# made off-hardware by the GUI smoke test; never deployed\n")
+        except Exception as exc:
+            return folder, f"{type(exc).__name__}: {exc}"
+        return folder, None
+
+
+# A runtime with a shots_per_load field, for the 'one shot per loaded setting' checkbox: setting k
+# plays a (k + 1) * 4-cycle pulse through test(reg == k); each setting runs shots_per_load times.
+BATCHED_RUNTIME_SOURCE = '''
+import numpy as np
+from acadia_qmsmt import IOConfig, QMsmtRuntime
+
+
+class BatchedShots(QMsmtRuntime):
+    stimulus: IOConfig
+    settings: int = 3
+    shots_per_load: int = 4
+
+    def main(self):
+        io = self.io("stimulus")
+        spc = int(io._samples_per_cycle)
+        pulses = [{"name": f"setting{k}", "data": np.full((k + 1) * 4 * spc, 0.2 + 0j)}
+                  for k in range(self.settings)]
+        memories = [io.get_waveform_memory(p) for p in pulses]
+        cache = self.acadia.CacheArray(shape=(1,), dtype=np.dtype("<i4"))
+
+        def sequence(a):
+            reg = a.sequencer().Register()
+            reg.load(cache[0])
+            for k, memory in enumerate(memories):
+                with a.sequencer().test(reg == k):
+                    with a.channel_synchronizer():
+                        a.schedule_waveform(memory, io.channel)
+
+        self.acadia.compile(sequence)
+        self.acadia.attach()
+        for p in pulses:
+            io.load_pulse(p)
+        for k in range(self.settings):
+            cache[0] = k
+            for _ in range(self.shots_per_load):
+                self.acadia.run()
+'''
+
 
 # ---------------------------------------------------------------------------------- harness
 
@@ -701,6 +771,32 @@ def section_menus(s):
         kv.show_context_menu(ipos)
         s.pump(0.3)
     lp = win.center_view.live.live_plot
+    # adaptive polling, always on: a slow update stretches the wait to its own time and turns the
+    # poll box light yellow (the number in it never changes); a fast one leaves both alone
+    real_update, interval, typed = lp.update_plot, lp.poll_interval_ms, lp.interval_input.text()
+    was_ready = lp.ready
+    try:
+        lp.poll_interval_ms, lp.ready = 100, True
+        lp.update_plot = lambda *args, **kwargs: time.sleep(0.4)     # a slow update of a big run
+        lp._poll()
+        slow_wait, slow_style, slow_tip = lp.timer.interval(), lp.interval_input.styleSheet(), lp.interval_input.toolTip()
+        lp.update_plot = lambda *args, **kwargs: None                 # a fast one
+        lp._poll()
+        fast_wait, fast_style = lp.timer.interval(), lp.interval_input.styleSheet()
+        s.check("slow update (0.4 s, interval 0.1 s): the next poll waits as long as it took",
+                390 <= slow_wait <= 600, f"{slow_wait} ms")
+        s.check("...and the poll box turns light yellow, its hover says why",
+                "background-color" in slow_style and "took 0.4" in slow_tip, slow_style)
+        s.check("fast update: back to the interval, the box back to normal",
+                fast_wait == 100 and fast_style == "", f"{fast_wait} ms, {fast_style!r}")
+        s.check("the number in the poll box is never changed", lp.interval_input.text() == typed,
+                lp.interval_input.text())
+    finally:
+        lp.update_plot, lp.poll_interval_ms, lp.ready = real_update, interval, was_ready
+        lp.interval_input.setStyleSheet("")
+        lp.timer.stop()
+        if lp.ready:
+            lp.timer.start(lp.poll_interval_ms)
     c = lp.canvas
     if c.figure.axes:
         ax = c.figure.axes[0]
@@ -1279,9 +1375,40 @@ def section_sequence(s):
     from PyQt5.QtWidgets import QComboBox, QGroupBox, QLabel, QSpinBox, QToolButton
     from matplotlib.backend_bases import MouseEvent
     from acadia_gui.gui import sequence_view
+    from acadia_gui.gui import center_view
     from acadia_gui.gui.center_view import SEQUENCE
-    error = s.fx.make_sequence_folders(("loop_2", "test_true", "test_false_nospec", "rb_stream",
-                                        "xeb_cycle_cz"))
+    # the installed qmsmt must be new enough; an older or unversioned one greys the toggle out
+    import acadia_qmsmt
+    real_version = acadia_qmsmt.__version__
+    reasons = {}
+    try:
+        for label, version in (("current", real_version), ("older", "1.0.9"), ("none", None)):
+            if version is None:
+                del acadia_qmsmt.__version__
+            else:
+                acadia_qmsmt.__version__ = version
+            reasons[label] = center_view._sequence_unavailable()
+    finally:
+        acadia_qmsmt.__version__ = real_version
+    s.check("installed qmsmt version accepted", reasons["current"] is None, str(reasons["current"]))
+    s.check("an older qmsmt (1.0.9) is refused, naming both versions",
+            "needs acadia_qmsmt 1.1.0" in (reasons["older"] or "")
+            and "installed: 1.0.9" in reasons["older"], str(reasons["older"]))
+    s.check("a qmsmt without a version is refused",
+            "older than 1.1.0" in (reasons["none"] or ""), str(reasons["none"]))
+    saved = center_view.SEQUENCE_AVAILABLE, center_view.SEQUENCE_UNAVAILABLE_TIP
+    center_view.SEQUENCE_AVAILABLE, center_view.SEQUENCE_UNAVAILABLE_TIP = False, reasons["older"]
+    try:
+        refused = center_view.CenterView()
+        s.check("refused: SeeQuence toggle greyed out, its hover says why",
+                not refused.btn_sequence.isEnabled() and refused.sequence is None
+                and refused._sequence_toggle.toolTip() == reasons["older"],
+                refused._sequence_toggle.toolTip())
+        refused.deleteLater()
+    finally:
+        center_view.SEQUENCE_AVAILABLE, center_view.SEQUENCE_UNAVAILABLE_TIP = saved
+    error = s.fx.make_sequence_folders(("loop_n", "test_true", "test_false_nospec", "rb_stream_uniform",
+                                        "xeb_cycle_cz", "nested_cool_n"))
     s.check("sequence test folders built off hardware", error is None, error or "")
     win = s.browser(size=(1800, 1000))
     cv = win.center_view
@@ -1296,6 +1423,64 @@ def section_sequence(s):
 
     def layout(trace):
         return tuple((p.index, p.start, p.stop) for p in trace.placements), round(trace.length_ns, 3)
+
+    # 'one shot per loaded setting': shown only for a runtime with shots_per_load, and it makes
+    # the first points the different settings instead of repeated shots of the first one
+    box = sw.one_shot_per_setting
+    load(s.fx.seq_folders[0])
+    s.check("one-shot box hidden for a runtime without shots_per_load", not box.isVisibleTo(sw))
+    batched, error = s.fx.make_batched_folder(settings=3, shots_per_load=4)
+    s.check("batched test folder built off hardware", error is None, error or "")
+    if error is None:
+
+        def played(point):
+            sw.step.setValue(point)
+            s.pump(0.1)
+            return [c.pulse for c in sw.trace.commands if c.pulse]
+
+        box.setChecked(True)
+        tr = load(batched)
+        s.check("one-shot box shown and ticked for a runtime with shots_per_load",
+                box.isVisibleTo(sw) and box.isChecked())
+        firsts = [played(p) for p in range(3)]
+        s.check("ticked: 3 points, one per setting", tr is not None and tr.n_points == 3
+                and firsts == [["setting0"], ["setting1"], ["setting2"]], f"{tr and tr.n_points} {firsts}")
+        box.setChecked(False)                       # retraces on its own
+        s.pump(0.3)
+        firsts = [played(p) for p in range(5)]
+        s.check("unticked: every shot its own point (12), the first 4 all setting 0",
+                sw.trace.n_points == 12 and firsts == [["setting0"]] * 4 + [["setting1"]],
+                f"{sw.trace.n_points} {firsts}")
+        box.setChecked(True)
+        s.pump(0.3)
+        s.check("ticked again: back to 3 points", sw.trace.n_points == 3, str(sw.trace.n_points))
+        kwargs = json.load(open(os.path.join(batched, "kwargs.json")))
+        s.check("the folder still says shots_per_load = 4", kwargs.get("shots_per_load") == 4,
+                str(kwargs.get("shots_per_load")))
+        load(s.fx.seq_folders[0])
+        s.check("hidden again on a runtime without the field", not box.isVisibleTo(sw))
+
+    # a run whose saved acadia_qmsmt.py cannot be imported: drawn with the installed one, and said
+    damaged = os.path.join(s.fx.seq, "damaged_saved_qmsmt", "260101_120000")
+    shutil.copytree(s.fx.seq_folders[0], damaged)
+    with open(os.path.join(damaged, "acadia_qmsmt.py"), "w") as f:
+        f.write("raise ImportError('this saved copy is damaged')\n")
+    logging.getLogger("sequence_viz").setLevel(logging.ERROR)
+    tr = load(damaged)
+    s.check("saved qmsmt unusable: drawn anyway, the status line says so with the reason",
+            tr is not None and "INSTALLED acadia_qmsmt" in sw.status.text()
+            and "damaged" in sw.status.text(), sw.status.text()[:160])
+    # an installed acadia without something the viewer relies on: one clear line, nothing drawn
+    from acadia.system import DMASynchronizer
+    kept = DMASynchronizer.__dict__["merge_schedules"]
+    delattr(DMASynchronizer, "merge_schedules")
+    try:
+        tr = load(s.fx.seq_folders[0])
+    finally:
+        setattr(DMASynchronizer, "merge_schedules", kept)
+    s.check("older acadia: the status names what is missing", tr is None
+            and "UnsupportedSDK" in sw.status.text() and "merge_schedules" in sw.status.text(),
+            sw.status.text()[:160])
 
     # every folder traces; the user's runs leave no __pycache__ behind
     for folder in (s.fx.runs if not s.fx.demo else []) + s.fx.seq_folders:
@@ -1346,7 +1531,7 @@ def section_sequence(s):
     s.check("rows and pins exercised", n_rows > 0 and n_pins > 0, f"{n_rows} rows, {n_pins} pins")
 
     # the drawing limit: a count that would draw too many blocks is lowered, other pins refused
-    loop = next((f for f in s.fx.seq_folders if "loop_2" in f), None)
+    loop = next((f for f in s.fx.seq_folders if "loop_n" in f), None)
     if loop is not None:
         tr = load(loop)
         key = next(iter(sw._flow_rows))
@@ -1431,6 +1616,61 @@ def section_sequence(s):
                 field.setValue(field.minimum())
             menu.close()
             s.pump(0.2)
+
+    # "This pass only": the inner loop of nested_cool_n (2 outer passes x 2 inner) pinned in the
+    # execution whose tab was clicked (the 2nd of 2 outer passes), apart from "All passes"
+    nested_cool = next((f for f in s.fx.seq_folders if "nested_cool_n" in f), None)
+    if nested_cool is not None:
+        tr = load(nested_cool)
+        sw.canvas.draw()
+        ax = sw.view.ax
+
+        def inner_passes():
+            return [v for (_first, depth), runs in sw.trace.executions.items() if depth == 1
+                    for _outer, v in runs]
+
+        def click(tab):
+            b, h = tab_row(tab["level"], ax._seqviz_tab_levels)
+            (x0, y0), (x1, y1) = tab_transform(ax).transform([(tab["x0"], b), (tab["x1"], b + h)])
+            sw.canvas.callbacks.process("button_press_event", MouseEvent(
+                "button_press_event", sw.canvas, (x0 + x1) / 2, (y0 + y1) / 2, button=1))
+            s.pump(0.2)
+            return sw._flow_menu, [a.text() for a in sw._flow_menu.actions()]
+
+        s.check("one pass: the inner loop runs 2 passes in each of the 2 outer passes",
+                inner_passes() == [2, 2], str(inner_passes()))
+        inner_tab = next(t for t in ax._seqviz_tabs if t["level"] == 2 and t["outer"] == (1,))
+        key = inner_tab["key"]
+        menu, texts = click(inner_tab)
+        s.check("one pass: the inner loop's menu has 'All passes' and 'This pass only'",
+                "All passes" in texts and any(t.startswith("This pass only") for t in texts), str(texts))
+        sw._flow_menu_pass_spin.setValue(1)
+        s.pump(0.2)
+        s.check("one pass: pinning the clicked pass to 1 changes only that execution",
+                inner_passes() == [2, 1] and sw.trace.loop_counts.get((*key, (1,))) == 1,
+                str(inner_passes()))
+        menu.close()
+        field = sw._flow_rows[key][1]
+        field.setValue(3)
+        s.pump(0.2)
+        s.check("one pass: 'All passes' = 3 changes the others, the one-pass pin still wins",
+                inner_passes() == [3, 1], str(inner_passes()))
+        field.setValue(field.minimum())
+        s.pump(0.2)
+        ax = sw.view.ax
+        inner_tab = next(t for t in ax._seqviz_tabs if t["level"] == 2 and t["outer"] == (1,))
+        menu, texts = click(inner_tab)
+        next(a for a in menu.actions() if a.text() == "auto" and a is menu.actions()[-1]).trigger()
+        s.pump(0.2)
+        s.check("one pass: 'auto' for the pass clears its pin", inner_passes() == [2, 2]
+                and (*key, (1,)) not in sw.trace.loop_counts, str(inner_passes()))
+        menu.close()
+        ax = sw.view.ax
+        menu, texts = click(next(t for t in ax._seqviz_tabs if t["level"] == 1))
+        s.check("one pass: the outermost loop has no 'This pass only'",
+                not any(t.startswith("This pass only") for t in texts), str(texts))
+        menu.close()
+        s.pump(0.2)
 
     # the step slider, its box and the arrow keys (a run with several sweep steps)
     stepped = None
