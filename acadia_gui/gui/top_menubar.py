@@ -1,20 +1,27 @@
 import psutil
 import os
+import time
+import subprocess
 from pathlib import Path
 import logging
 
 
-from PyQt5.QtWidgets import QMenuBar, QAction, QLabel, QApplication, QTextEdit, QWidget, QVBoxLayout, QFrame, QToolButton, QHBoxLayout, QInputDialog, QMessageBox
-from PyQt5.QtCore import QTimer, Qt
-from PyQt5.QtGui import QIcon
+from PyQt5.QtWidgets import QMenuBar, QAction, QLabel, QApplication, QTextEdit, QWidget, QVBoxLayout, QFrame, QToolButton, QHBoxLayout, QInputDialog, QMessageBox, QPushButton
+from PyQt5.QtCore import QTimer, Qt, QUrl, pyqtSignal
+from PyQt5.QtGui import QIcon, QDesktopServices
 
 
 from acadia_gui import THEME_PATH, CONFIG_PATH
 from acadia_gui.icons import get_icon
-from acadia_gui.utils import load_user_config, save_user_config
+from acadia_gui.utils import load_user_config, update_user_config
+from acadia_qmsmt.utils.path_adapter import detect_platform, to_windows_path
 
 MEM_THRES_MEDIUM = 3 # threshold for medium memory usage, in GB
 MEM_THRES_HIGH = 10 # threshold for high memory usage, in GB
+
+REPO_ROOT = Path(__file__).resolve().parents[2]     # the acadia_gui checkout (editable install)
+README_PATH = REPO_ROOT / "readme.md"
+WINDOWS_OPENER = "/mnt/c/Windows/explorer.exe"     # on WSL: opens with the Windows default app
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +30,43 @@ try:
 except Exception as e:
     logger.warning(f"Failed to load 'pympler' module: {e}; python object memory usage is not shown. ", exc_info=True)
     asizeof = None
+
+
+def _open_external(target, is_file):
+    """Open a file or URL with the system's default app. On WSL, Qt finds no launcher, so the
+    Windows default app is used through explorer.exe. Returns whether it was handed over."""
+    if detect_platform() == "wsl":
+        if not os.path.exists(WINDOWS_OPENER):
+            return False
+        try:
+            subprocess.Popen([WINDOWS_OPENER, to_windows_path(target) if is_file else target],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True      # explorer.exe exits with 1 even when it worked, so no exit check
+        except OSError as e:
+            logger.warning(f"Could not open {target} with explorer.exe: {e}")
+            return False
+    url = QUrl.fromLocalFile(target) if is_file else QUrl(target)
+    return QDesktopServices.openUrl(url)
+
+
+def _repo_url():
+    """The checkout's GitHub page (from its origin remote), else the project page recorded in the
+    installed package's metadata (a pip-installed copy has no checkout), or None."""
+    try:
+        url = subprocess.check_output(["git", "-C", str(REPO_ROOT), "config", "--get", "remote.origin.url"],
+                                      text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
+    except Exception:
+        url = ""
+    if not url:
+        try:
+            from importlib.metadata import metadata
+            url = metadata("acadia_gui").get("Home-page") or ""
+        except Exception:
+            return None
+    if url.startswith("git@"):                                    # git@host:owner/repo.git
+        url = "https://" + url[len("git@"):].replace(":", "/", 1)
+    url = url[:-len(".git")] if url.endswith(".git") else url
+    return url if url.startswith("http") else None
 
 
 def count_qobjects():
@@ -41,6 +85,7 @@ def count_qobjects():
 
 
 class AppMenuBar(QMenuBar):
+    instrument_tracker_requested = pyqtSignal()
     def __init__(self, parent=None, apply_theme_callback=None):
         super().__init__(parent)
         self.apply_theme_callback = apply_theme_callback
@@ -51,7 +96,14 @@ class AppMenuBar(QMenuBar):
         # === Menus ===
         self.theme_menu = self.addMenu("Theme")
         self.view_menu = self.addMenu("View")
-        self.help_menu = self.addMenu("Help")
+        self.tools_menu = self.addMenu("Tools")
+        self.instrument_tracker_action = self.tools_menu.addAction("Instrument tracker")
+        self.instrument_tracker_action.setToolTip("The history of the saved instrument parameters "
+                                                  "of every run under the root folder")
+        self.instrument_tracker_action.triggered.connect(self.instrument_tracker_requested)
+        self.help_action = self.addAction("Help")
+        self.help_action.setToolTip("Open the acadia_gui readme")
+        self.help_action.triggered.connect(self.open_readme)
 
         self._load_themes()
         self.set_view_actions()
@@ -74,9 +126,15 @@ class AppMenuBar(QMenuBar):
             self.mem_textbox.setMinimumWidth(250)
             self.mem_textbox.setMinimumHeight(250)
 
+            # the breakdown walks every object each panel holds (a loaded run's data included), so it
+            # is computed when the popup opens and on Refresh, not on the 1 s memory-label timer
+            self.mem_refresh_button = QPushButton("Refresh")
+            self.mem_refresh_button.clicked.connect(self.update_mem_pop_text)
+
             layout = QVBoxLayout(self.mem_popup)
             layout.setContentsMargins(3, 3, 3, 3)
             layout.addWidget(self.mem_textbox)
+            layout.addWidget(self.mem_refresh_button)
 
         self.update_memory_label()
         self.updateGeometry()
@@ -124,9 +182,8 @@ class AppMenuBar(QMenuBar):
     def set_theme(self, theme_name: str, save=True):
         if self.apply_theme_callback:
             self.apply_theme_callback(theme_name)
-        if save:
-            self.config["theme"] = theme_name
-            save_user_config(self.config)
+        if save:   # only this key, against the settings on disk: others may have changed since startup
+            self.config = update_user_config(theme=theme_name)
 
     def update_memory_label(self):
         mem_bytes = psutil.Process(os.getpid()).memory_info().rss
@@ -147,21 +204,20 @@ class AppMenuBar(QMenuBar):
 
         self.mem_label.setText(f"Memory: {mem_gb:.2f} GB")
 
-        if asizeof and self.mem_popup.isVisible():
-            self.update_mem_pop_text()
-
     def get_tab_memory_usage(self):
         if self.parent_window is None:
             return "No parent window found."
 
+        center = getattr(self.parent_window, "center_view", None)   # live plots + sequence view
         components = {
             "FolderTreeWidget": getattr(self.parent_window, "folder_tree", None),
             "YamlViewer": getattr(self.parent_window.right_tabs, "config_yaml_tab", None),
             "KwargsJsonViewer": getattr(self.parent_window.right_tabs, "kwargs_json_tab", None),
             "InstrumentParamsViewer": getattr(self.parent_window.right_tabs, "instruments_tab", None),
             "LogViewer": getattr(self.parent_window.right_tabs, "log_tab", None),
-            "FigureDisplayWidget": getattr(self.parent_window, "figure_display", None),
-            "| - LivePlotWidget": getattr(self.parent_window.figure_display, "live_plot", None),
+            "FigureDisplayWidget": getattr(center, "live", None),
+            "| - LivePlotWidget": getattr(getattr(center, "live", None), "live_plot", None),
+            "SequenceWidget": getattr(center, "sequence", None),
             "\nTotal Tracked Memory": self # cause we gather all the objects here
         }
 
@@ -181,6 +237,7 @@ class AppMenuBar(QMenuBar):
         return "\n".join(result_lines)
 
     def update_mem_pop_text(self):
+        start = time.perf_counter()
 
         # Count number of live QObjects
         num_qobjects = count_qobjects()
@@ -190,6 +247,8 @@ class AppMenuBar(QMenuBar):
 
         message = f"--- Numer of Qt QObjects : {num_qobjects} ---\n\n"
         message += py_mem_msg
+        message += (f"\n\nMeasured at {time.strftime('%H:%M:%S')} "
+                    f"({time.perf_counter() - start:.2f} s); Refresh to measure again")
         if len(message) > 3000:
             message = message[:3000] + "\n... (truncated)"
         self.mem_textbox.setText(message)
@@ -240,16 +299,26 @@ class AppMenuBar(QMenuBar):
         self.view_menu.addAction(self.set_scaling_action)
 
 
+    def open_readme(self):
+        """Open the readme with the system's default app for .md files, or else the repo's page
+        in the default browser; say where the readme is if neither opens."""
+        if README_PATH.is_file() and _open_external(str(README_PATH), is_file=True):
+            return
+        url = _repo_url()
+        if url and _open_external(url, is_file=False):
+            return
+        where = f"It is at:\n{README_PATH}" if README_PATH.is_file() else "It was not found next to the package."
+        QMessageBox.information(self, "Help", f"Could not open the acadia_gui readme. {where}")
+
     def change_gui_scaling(self):
-        current_scale = float(self.config.get("scale_factor", "1.0"))
+        current_scale = float(load_user_config().get("scale_factor") or 1.0)
         new_scale, ok = QInputDialog.getDouble(
             self, "Set GUI Scaling Factor",
             "Recommended values:\n1.0 for 1080p\n1.2 for 2K\n2 for 4K",
             value=current_scale, min=0.5, max=4.0, decimals=1
         )
         if ok:
-            self.config["scale_factor"] = str(new_scale)
-            save_user_config(self.config)
+            self.config = update_user_config(scale_factor=str(new_scale))
             QMessageBox.information(self, "Restart Required", "Restart the application to apply new scaling.\n\n"
                                     f"If the GUI becomes unusable, "
                                     f"manually edit the value of `scale_factor` in `{CONFIG_PATH}`")

@@ -6,9 +6,10 @@ Exposes the same ``clear`` / ``load_images`` / ``set_theme`` interface as
 :class:`~.plot_view.FigureDisplayWidget`, so it drops into ``main_data_browser``
 in place of it -- the browser keeps calling the same three methods.
 
-The sequence view traces lazily: a folder selection refreshes the live view
-immediately but only marks the sequence view dirty, tracing it when the user
-actually switches to it (tracing costs ~0.1-0.3 s and folder clicks are frequent).
+Only the view on screen does work. A folder selection loads it into the visible view
+and marks the other one stale; that one loads when the user switches to it. Loading a
+run into the live view processes its data (seconds for a large run), and tracing costs
+~0.1-0.3 s, while folder clicks are frequent. The hidden live view also stops polling.
 """
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QFontMetrics
@@ -17,20 +18,40 @@ from PyQt5.QtWidgets import (QHBoxLayout, QLabel, QPushButton, QSizePolicy,
 
 from .plot_view import FigureDisplayWidget
 
-# Compatibility layer: the SeeQuence view needs acadia_qmsmt.sequence_viz, added in qmsmt
-# 1.0. Against an older installed qmsmt the module is absent, so importing SequenceWidget
-# (which imports it at module load) would break the whole browser. Probe for it first and
-# only pull the widget in when present; otherwise CenterView greys the toggle out with a
-# hover explaining why.
-try:
-    import acadia_qmsmt.sequence_viz  # noqa: F401  (presence probe)
-    from .sequence_view import SequenceWidget
-    SEQUENCE_AVAILABLE = True
-except ImportError:
-    SequenceWidget = None
-    SEQUENCE_AVAILABLE = False
+# Compatibility layer: the SeeQuence view needs the acadia_qmsmt.sequence_viz of qmsmt
+# QMSMT_REQUIRED or later. The installed qmsmt reports its version in acadia_qmsmt.__version__
+# (acadia_qmsmt/_version.py, bumped on every commit; versions before 1.1.0 have none). With an
+# older or unversioned qmsmt the sequence panel is not imported at all, and CenterView greys the
+# toggle out with a hover saying which version is needed and which is installed.
+QMSMT_REQUIRED = (1, 1, 0)
 
-SEQUENCE_UNAVAILABLE_TIP = "Requires qmsmt version ≥ 1.0"
+
+def _sequence_unavailable():
+    """Why the SeeQuence view cannot be used with the installed qmsmt, or None."""
+    needed = ".".join(map(str, QMSMT_REQUIRED))
+    try:
+        import acadia_qmsmt
+    except ImportError:
+        return f"SeeQuence needs acadia_qmsmt {needed} or later; acadia_qmsmt is not installed"
+    try:
+        installed = tuple(int(part) for part in acadia_qmsmt.__version__.split("."))
+    except (AttributeError, ValueError):
+        installed = None
+    if installed is None or installed < QMSMT_REQUIRED:
+        have = ".".join(map(str, installed)) if installed else "a version older than 1.1.0"
+        return (f"SeeQuence needs acadia_qmsmt {needed} or later; installed: {have} "
+                f"({list(acadia_qmsmt.__path__)[0]})")
+    return None
+
+
+SEQUENCE_UNAVAILABLE_TIP = _sequence_unavailable()
+SequenceWidget = None
+if SEQUENCE_UNAVAILABLE_TIP is None:
+    try:
+        from .sequence_view import SequenceWidget
+    except ImportError as exc:
+        SEQUENCE_UNAVAILABLE_TIP = f"SeeQuence cannot load: {exc}"
+SEQUENCE_AVAILABLE = SequenceWidget is not None
 
 LIVE, SEQUENCE = 0, 1
 
@@ -48,6 +69,8 @@ class CenterView(QWidget):
         self._folder = None
         self._is_data_folder = True
         self._sequence_dirty = True      # sequence needs a (re)trace before showing
+        self._live_dirty = False         # live view shows another folder than self._folder
+        self._live_paused = False        # its poll timer was stopped when it was hidden
 
         self.stack = QStackedWidget()
         self.stack.insertWidget(LIVE, self.live)
@@ -112,9 +135,22 @@ class CenterView(QWidget):
         self.btn_live.setChecked(index == LIVE)
         self.btn_sequence.setChecked(index == SEQUENCE)
         self.stack.setCurrentIndex(index)
-        if index == SEQUENCE and self._sequence_dirty:
-            self.sequence.load_folder(self._folder)   # never raises
-            self._sequence_dirty = False
+        timer = self.live.live_plot.timer
+        if index == SEQUENCE:
+            if timer.isActive():            # no polling a run nobody is looking at
+                timer.stop()
+                self._live_paused = True
+            if self._sequence_dirty:
+                self.sequence.load_folder(self._folder)   # never raises
+                self._sequence_dirty = False
+        elif self._live_dirty:
+            self._live_paused = False
+            self._live_dirty = False
+            if self._folder:
+                self.live.load_images(self._folder, is_data_folder=self._is_data_folder)
+        elif self._live_paused:
+            self._live_paused = False
+            timer.start()                   # same folder: carry on where it left off
 
     # ---------------- FigureDisplayWidget-compatible interface ----------------
 
@@ -124,11 +160,18 @@ class CenterView(QWidget):
         self._is_data_folder = is_data_folder
         self._full_path = str(folder_path) if folder_path else ""
         self._update_path_label()
-        self.live.load_images(folder_path, is_data_folder=is_data_folder)
-        self._sequence_dirty = True
         if self.mode == SEQUENCE and self.sequence is not None:
             self.sequence.load_folder(folder_path)
             self._sequence_dirty = False
+            self.live.live_plot.stop()      # it would keep polling the previous run
+            self._live_dirty, self._live_paused = True, False
+        else:
+            self.live.load_images(folder_path, is_data_folder=is_data_folder)
+            self._sequence_dirty = True
+
+    def will_process(self, folder_path, is_data_folder=True):
+        """Whether ``load_images`` would process the run's data now (the live view is showing)."""
+        return self.mode != SEQUENCE and self.live.will_process(folder_path, is_data_folder)
 
     def clear(self):
         self.live.clear()
@@ -136,6 +179,7 @@ class CenterView(QWidget):
             self.sequence.clear()
         self._folder = None
         self._sequence_dirty = True
+        self._live_dirty = self._live_paused = False
         self._full_path = ""
         self._update_path_label()
 

@@ -15,7 +15,13 @@ class YamlViewer(QTabWidget):
 
     def load_yaml_files(self, folder_path):
         self.clear()
-        yaml_files = find_yaml_files(folder_path)
+        try:
+            yaml_files = find_yaml_files(folder_path)
+        except OSError as e:    # no read permission, deleted meanwhile, network share not answering
+            browser = QTextBrowser()
+            browser.setPlainText(f"Cannot read this folder: {e.strerror or e}")
+            self.addTab(browser, "No Config")
+            return
 
         # Load yaml_key_index.json
         index_path = os.path.join(folder_path, "yaml_key_index.json")

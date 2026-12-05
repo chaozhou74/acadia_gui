@@ -44,13 +44,15 @@ class KwargsJsonViewer(QWidget):
             self.tree.addTopLevelItem(QTreeWidgetItem(["Error", f"{KWARGS_JSON_FILE} not found"]))
             return
 
-        with open(self.json_path, "r") as f:
-            try:
+        # opening is inside the error handling too: the file can become unreadable (permissions,
+        # deleted, network share) between the existence check and the open
+        try:
+            with open(self.json_path, "r") as f:
                 data = json.load(f)
-                data = Runtime._untransform_arg(data)
-                self._populate_tree(data)
-            except Exception as e:
-                self.tree.addTopLevelItem(QTreeWidgetItem(["Error", str(e)]))
+            data = Runtime._untransform_arg(data)
+            self._populate_tree(data)
+        except Exception as e:
+            self.tree.addTopLevelItem(QTreeWidgetItem(["Error", str(e)]))
 
     def _populate_tree(self, obj, parent=None):
         """Recursively populate the tree with dictionary/list items."""
@@ -108,7 +110,7 @@ class KwargsJsonViewer(QWidget):
         if not selected:
             return
 
-        menu = QMenu()
+        menu = QMenu(self.window())   # parented: see LivePlotWidget.handle_right_click
         obj = selected.data(0, Qt.UserRole)
 
         # add copy option
@@ -120,6 +122,7 @@ class KwargsJsonViewer(QWidget):
 
         # get action
         action = menu.exec_(self.tree.viewport().mapToGlobal(position))
+        menu.deleteLater()      # the window owns it; deleted once this handler returns
         if action is None:
             return
 
